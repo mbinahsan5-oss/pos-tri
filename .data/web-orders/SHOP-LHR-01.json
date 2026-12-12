@@ -1,0 +1,58 @@
+[
+  {
+    "orderId": "web-1797105744803-6vfn6s",
+    "shopId": "SHOP-LHR-01",
+    "customerUid": "website-api",
+    "customerName": "Ayesha From Website",
+    "customerPhone": "+92 321 9876543",
+    "deliveryAddress": "Street 9, DHA Phase 5, Lahore",
+    "orderType": "delivery",
+    "status": "accepted",
+    "items": [
+      {
+        "itemId": "web-item-1",
+        "name": "Double Wagyu Smash",
+        "unitPrice": 1290,
+        "quantity": 1
+      },
+      {
+        "itemId": "web-item-2",
+        "name": "Single-Origin Flat White",
+        "unitPrice": 450,
+        "quantity": 2
+      }
+    ],
+    "grandTotal": 2190,
+    "note": "No onions please",
+    "source": "ayeshakitchen.com",
+    "createdAtMs": 1797105744803
+  },
+  {
+    "orderId": "web-1797104798158-x80jwq",
+    "shopId": "SHOP-LHR-01",
+    "customerUid": "website-api",
+    "customerName": "Website Test Customer",
+    "customerPhone": "+92 300 0000000",
+    "deliveryAddress": "Test Street 42, Lahore",
+    "orderType": "delivery",
+    "status": "accepted",
+    "items": [
+      {
+        "itemId": "web-item-1",
+        "name": "Zinger Burger",
+        "unitPrice": 550,
+        "quantity": 2
+      },
+      {
+        "itemId": "web-item-2",
+        "name": "Pepsi 500ml",
+        "unitPrice": 120,
+        "quantity": 1
+      }
+    ],
+    "grandTotal": 1220,
+    "note": "automated smoke test",
+    "source": "smoke-test",
+    "createdAtMs": 1797104798158
+  }
+]

@@ -1,0 +1,832 @@
+{
+  "entities": {
+    "CloudUser": {
+      "title": "CloudUser",
+      "description": "Authenticated shop owner or remote analytics viewer profile.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 160
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "displayName", "createdAt", "updatedAt"]
+    },
+    "CloudShop": {
+      "title": "CloudShop",
+      "description": "Multi-tenant POS shop summary & live analytics state owned by a verified Firebase user.",
+      "type": "object",
+      "properties": {
+        "shopId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerEmail": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 160
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "branch": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "city": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "currency": {
+          "type": "string",
+          "maxLength": 8
+        },
+        "taxRate": {
+          "type": "number"
+        },
+        "taxMode": {
+          "type": "string",
+          "enum": ["inclusive", "exclusive"]
+        },
+        "businessType": {
+          "type": "string",
+          "enum": ["restaurant", "mart_grocery"]
+        },
+        "websitePublished": {
+          "type": "boolean"
+        },
+        "websiteSlug": {
+          "type": "string",
+          "maxLength": 80,
+          "pattern": "^[a-z0-9_\\-]+$"
+        },
+        "websiteCustomDomain": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "totalRevenue": {
+          "type": "number"
+        },
+        "settledCount": {
+          "type": "number"
+        },
+        "avgTicket": {
+          "type": "number"
+        },
+        "totalExpenses": {
+          "type": "number"
+        },
+        "netProfit": {
+          "type": "number"
+        },
+        "openShiftCount": {
+          "type": "number"
+        },
+        "activeStaffCount": {
+          "type": "number"
+        },
+        "lowStockCount": {
+          "type": "number"
+        },
+        "paymentSummary": {
+          "type": "object"
+        },
+        "channelSummary": {
+          "type": "object"
+        },
+        "topItems": {
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "shopId",
+        "ownerUid",
+        "ownerEmail",
+        "name",
+        "branch",
+        "city",
+        "currency",
+        "taxRate",
+        "taxMode",
+        "totalRevenue",
+        "settledCount",
+        "avgTicket",
+        "totalExpenses",
+        "netProfit",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CloudOrder": {
+      "title": "CloudOrder",
+      "description": "Synced POS order record stored under a shop for remote multi-device analytics.",
+      "type": "object",
+      "properties": {
+        "orderId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "shopId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "orderNumber": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "orderType": {
+          "type": "string",
+          "enum": ["dine_in", "takeaway", "delivery"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["open", "settled", "held", "voided"]
+        },
+        "cashierName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "subtotal": {
+          "type": "number"
+        },
+        "discountTotal": {
+          "type": "number"
+        },
+        "taxTotal": {
+          "type": "number"
+        },
+        "grandTotal": {
+          "type": "number"
+        },
+        "paidTotal": {
+          "type": "number"
+        },
+        "itemCount": {
+          "type": "number"
+        },
+        "paymentMethods": {
+          "type": "array"
+        },
+        "orderCreatedAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "orderId",
+        "shopId",
+        "ownerUid",
+        "orderNumber",
+        "orderType",
+        "status",
+        "cashierName",
+        "grandTotal",
+        "orderCreatedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CloudExpense": {
+      "title": "CloudExpense",
+      "description": "Synced POS expense entry for remote net profit analytics.",
+      "type": "object",
+      "properties": {
+        "expenseId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "shopId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "category": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "amount": {
+          "type": "number"
+        },
+        "recordedBy": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "expenseCreatedAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "expenseId",
+        "shopId",
+        "ownerUid",
+        "category",
+        "description",
+        "amount",
+        "recordedBy",
+        "expenseCreatedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CloudBackup": {
+      "title": "CloudBackup",
+      "description": "Structured PIN-free Google-account automatic branch backup snapshot under /shops/{shopId}/backups.",
+      "type": "object",
+      "properties": {
+        "backupId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "shopId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerEmail": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 160
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "checksum": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "createdAtIso": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "createdAtMs": {
+          "type": "number"
+        },
+        "shopProfile": {
+          "type": "object"
+        },
+        "summary": {
+          "type": "object"
+        },
+        "categories": {
+          "type": "array"
+        },
+        "menuItems": {
+          "type": "array"
+        },
+        "tables": {
+          "type": "array"
+        },
+        "recentOrders": {
+          "type": "array"
+        },
+        "recentExpenses": {
+          "type": "array"
+        },
+        "recentShifts": {
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "backupId",
+        "shopId",
+        "ownerUid",
+        "ownerEmail",
+        "reason",
+        "checksum",
+        "createdAtIso",
+        "createdAtMs",
+        "shopProfile",
+        "summary",
+        "categories",
+        "menuItems",
+        "tables",
+        "recentOrders",
+        "recentExpenses",
+        "recentShifts",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PublicStorefront": {
+      "title": "PublicStorefront",
+      "description": "Non-PII public website storefront published by the shop owner.",
+      "type": "object",
+      "properties": {
+        "shopId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "tagline": {
+          "type": "string",
+          "maxLength": 180
+        },
+        "branch": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "city": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "currency": {
+          "type": "string",
+          "maxLength": 8
+        },
+        "taxRate": {
+          "type": "number"
+        },
+        "taxMode": {
+          "type": "string",
+          "enum": ["inclusive", "exclusive"]
+        },
+        "deliveryFee": {
+          "type": "number"
+        },
+        "businessType": {
+          "type": "string",
+          "enum": ["restaurant", "mart_grocery"]
+        },
+        "websiteSlug": {
+          "type": "string",
+          "maxLength": 80,
+          "pattern": "^[a-z0-9_\\-]+$"
+        },
+        "headline": {
+          "type": "string",
+          "maxLength": 140
+        },
+        "accentColor": {
+          "type": "string",
+          "enum": ["blue", "emerald", "amber", "rose", "slate"]
+        },
+        "customDomain": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "websiteDomain": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "billPartner": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "categories": {
+          "type": "array"
+        },
+        "whatsappPhone": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "allowTakeaway": {
+          "type": "boolean"
+        },
+        "allowDelivery": {
+          "type": "boolean"
+        },
+        "isPublished": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "shopId",
+        "ownerUid",
+        "name",
+        "branch",
+        "city",
+        "currency",
+        "taxRate",
+        "taxMode",
+        "isPublished",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PublicCatalogItem": {
+      "title": "PublicCatalogItem",
+      "description": "Public menu or grocery product published for website ordering.",
+      "type": "object",
+      "properties": {
+        "itemId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "shopId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 140
+        },
+        "categoryId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "categoryName": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "categorySortOrder": {
+          "type": "number"
+        },
+        "sku": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "barcode": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "price": {
+          "type": "number"
+        },
+        "unit": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "variants": {
+          "type": "array"
+        },
+        "available": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "itemId",
+        "shopId",
+        "ownerUid",
+        "name",
+        "categoryName",
+        "price",
+        "available",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WebOrder": {
+      "title": "WebOrder",
+      "description": "Online customer order placed from the connected website and received by POS/KDS.",
+      "type": "object",
+      "properties": {
+        "orderId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "shopId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "customerUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "customerName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "customerPhone": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "deliveryAddress": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "orderType": {
+          "type": "string",
+          "enum": ["takeaway", "delivery"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "accepted", "completed", "cancelled"]
+        },
+        "items": {
+          "type": "array"
+        },
+        "grandTotal": {
+          "type": "number"
+        },
+        "note": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "orderId",
+        "shopId",
+        "customerUid",
+        "customerName",
+        "orderType",
+        "status",
+        "items",
+        "grandTotal",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "LicenseKey": {
+      "title": "LicenseKey",
+      "description": "Provider-issued shop license validation record keyed by SHA-256 hash of license code (zero PII).",
+      "type": "object",
+      "properties": {
+        "keyHash": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "keyPreview": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "issuedByUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "assignedShopId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^(\\*|[a-zA-Z0-9_\\-]+)$"
+        },
+        "activatedShopId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^$|^[a-zA-Z0-9_\\-]+$"
+        },
+        "activatedByUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^$|^[a-zA-Z0-9_\\-]+$"
+        },
+        "shopLabel": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "plan": {
+          "type": "string",
+          "enum": ["standard", "pro_website", "enterprise"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "revoked", "suspended"]
+        },
+        "expiresAt": {
+          "type": "string",
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "activatedAtMs": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "keyHash",
+        "keyPreview",
+        "issuedByUid",
+        "assignedShopId",
+        "activatedShopId",
+        "activatedByUid",
+        "plan",
+        "status",
+        "expiresAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AdminIssuedLicense": {
+      "title": "AdminIssuedLicense",
+      "description": "Master provider private vault record storing full generated license strings (admin-only access).",
+      "type": "object",
+      "properties": {
+        "keyHash": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "licenseKey": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "issuedByUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "assignedShopId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^(\\*|[a-zA-Z0-9_\\-]+)$"
+        },
+        "shopLabel": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "plan": {
+          "type": "string",
+          "enum": ["standard", "pro_website", "enterprise"]
+        },
+        "expiresAt": {
+          "type": "string",
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "keyHash",
+        "licenseKey",
+        "issuedByUid",
+        "assignedShopId",
+        "plan",
+        "expiresAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/CloudUser" },
+      "description": "Cloud profile for shop owners checking remote analytics."
+    },
+    "/shops/{shopId}": {
+      "schema": { "$ref": "#/entities/CloudShop" },
+      "description": "Shop analytics summary and multi-device sync root owned by ownerUid."
+    },
+    "/shops/{shopId}/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/CloudOrder" },
+      "description": "Synced POS orders scoped strictly under parent shop."
+    },
+    "/shops/{shopId}/expenses/{expenseId}": {
+      "schema": { "$ref": "#/entities/CloudExpense" },
+      "description": "Synced POS expenses scoped strictly under parent shop."
+    },
+    "/shops/{shopId}/backups/{backupId}": {
+      "schema": { "$ref": "#/entities/CloudBackup" },
+      "description": "1-minute and event-driven Google-account branch backup snapshots."
+    },
+    "/publicShops/{shopId}": {
+      "schema": { "$ref": "#/entities/PublicStorefront" },
+      "description": "Public storefront profile published for website visitors."
+    },
+    "/publicShops/{shopId}/catalog/{itemId}": {
+      "schema": { "$ref": "#/entities/PublicCatalogItem" },
+      "description": "Public storefront catalog items for website ordering."
+    },
+    "/publicShops/{shopId}/webOrders/{orderId}": {
+      "schema": { "$ref": "#/entities/WebOrder" },
+      "description": "Incoming online website orders synced to POS register and KDS."
+    },
+    "/licenseKeys/{keyHash}": {
+      "schema": { "$ref": "#/entities/LicenseKey" },
+      "description": "Per-shop license verification & one-time activation state (issued strictly by provider admin)."
+    },
+    "/adminLicenses/{keyHash}": {
+      "schema": { "$ref": "#/entities/AdminIssuedLicense" },
+      "description": "Master provider private key vault accessible only to admin email."
+    }
+  }
+}

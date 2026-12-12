@@ -1,0 +1,6 @@
+{
+  "name": "ButterPOS Pro",
+  "description": "Commercial Multi-Shop Restaurant & Retail Point of Sale Terminal with Dual-Printer Routing, KDS, Shift Control, and 3-Layer Auto-Backup.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
