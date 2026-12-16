@@ -1403,7 +1403,7 @@ export function createNewShopDatabase(
       provider: 'builtin_server',
       endpointUrl: '/api/sync',
       apiKey: '',
-      autoSyncOnSettlement: false,
+      autoSyncOnSettlement: true,
     },
     nextTokenNumber: 1,
     nextOrderSeq: 1001,

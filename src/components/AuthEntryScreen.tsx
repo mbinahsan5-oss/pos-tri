@@ -1,8 +1,10 @@
 import React, { useState } from 'react';
 import {
+  ArrowLeftRight,
   BarChart3,
   Building2,
   CheckCircle2,
+  CloudDownload,
   Delete,
   Globe,
   KeyRound,
@@ -19,16 +21,39 @@ import type { ShopBusinessType, ShopConfig, ShopDatabase, StaffRole, StaffUser, 
 import type { ShopRegistryEntry } from '../services/storageService';
 import { createNewShopDatabase } from '../services/seedData';
 import { playPosBeep } from '../services/soundService';
-import { isMasterLicenseProvider, isShopLicenseValid } from '../services/licenseService';
+import { isMasterLicenseProvider, isShopLicenseValid, normalizeLicenseKey } from '../services/licenseService';
+import { formatCloudAuthError, formatFirestoreUserError, getAuthDomainBlockedHost } from '../firebase';
+import { AuthDomainFixHint } from './AuthDomainFixHint';
+
+export interface ConnectedShopHint {
+  shopName: string;
+  shopId: string;
+  defaultPin: string;
+  defaultUsername: string;
+  defaultPassword: string;
+  restoredFrom?: 'vault' | 'server' | 'cloud' | null;
+  restoredCounts?: {
+    items: number;
+    orders: number;
+    expenses: number;
+    shifts: number;
+    customers: number;
+  };
+}
 
 interface AuthEntryScreenProps {
   shops: ShopRegistryEntry[];
   activeShopId: string;
   currentDb: ShopDatabase;
+  isTerminalConnected: boolean;
+  justConnectedHint?: ConnectedShopHint | null;
+  onDismissConnectedHint?: () => void;
   cloudUser?: User | null;
   theme: 'light' | 'dark';
   onToggleTheme: () => void;
-  onSelectShop: (shopId: string) => void;
+  onConnectShopByNameAndKey: (shopName: string, licenseKey: string) => Promise<void>;
+  onRestoreCloudBackup?: () => Promise<{ ok: boolean; message: string }>;
+  onDisconnectShop: () => void;
   onCreateShop: (newDb: ShopDatabase, adminUser: StaffUser) => void;
   onLoginSuccess: (user: StaffUser) => void;
   onOpenRemoteAnalytics: () => void;
@@ -64,12 +89,17 @@ const PIN_KEYPAD_KEYS: Array<{ digit: string; sub: string }> = [
 
 export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({
   shops,
-  activeShopId,
+  activeShopId: _activeShopId,
   currentDb,
+  isTerminalConnected,
+  justConnectedHint,
+  onDismissConnectedHint,
   cloudUser,
   theme,
   onToggleTheme,
-  onSelectShop,
+  onConnectShopByNameAndKey,
+  onRestoreCloudBackup,
+  onDisconnectShop,
   onCreateShop,
   onLoginSuccess,
   onOpenRemoteAnalytics,
@@ -85,6 +115,14 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({
   const [password, setPassword] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
   const [showOnboarding, setShowOnboarding] = useState(false);
+
+  // Isolated Shop Name + License Key entry state
+  const [connectShopName, setConnectShopName] = useState('');
+  const [connectLicenseKey, setConnectLicenseKey] = useState('');
+  const [connectBusy, setConnectBusy] = useState(false);
+  const [connectError, setConnectError] = useState('');
+  const [cloudRestoreBusy, setCloudRestoreBusy] = useState(false);
+  const [cloudRestoreFeedback, setCloudRestoreFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
   // Onboarding wizard state
   const [wizShopId, setWizShopId] = useState(`SHOP-BR-${Math.floor(10 + Math.random() * 89)}`);
@@ -104,6 +142,26 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({
   const [wizAdminPin, setWizAdminPin] = useState('1234');
   const [wizTemplate, setWizTemplate] = useState<'restaurant' | 'mart_grocery' | 'blank'>('restaurant');
   const [wizError, setWizError] = useState('');
+
+  const handleConnectSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setConnectError('');
+    setConnectBusy(true);
+    try {
+      await onConnectShopByNameAndKey(connectShopName, connectLicenseKey);
+      playPosBeep('settle');
+      setPinInput('');
+      setSelectedStaffForPin(null);
+      setErrorMsg('');
+    } catch (err) {
+      playPosBeep('error');
+      setConnectError(
+        formatFirestoreUserError(err, 'Could not verify Shop Name and License Key.')
+      );
+    } finally {
+      setConnectBusy(false);
+    }
+  };
 
   const handlePinDigit = (digit: string) => {
     setErrorMsg('');
@@ -223,8 +281,8 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({
   };
 
   return (
-    <div className="min-h-screen w-full flex flex-col transition-colors">
-      {/* Frosted iOS Top Brand Header */}
+    <div className="min-h-dvh w-full flex flex-col transition-colors">
+      {/* Frosted iOS Top Brand Header — strictly zero cross-shop leakage */}
       <header className="min-h-14 py-2 glass-bubble-panel border-x-0 border-t-0 px-4 sm:px-6 flex flex-wrap items-center justify-between gap-2.5 shrink-0 z-10">
         <div className="flex items-center gap-3">
           <div className="h-10 w-10 rounded-[14px] btn-3d-primary flex items-center justify-center font-extrabold text-base">
@@ -233,6 +291,12 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({
           <span className="text-base font-extrabold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap">
             Trivox POS
           </span>
+          {isTerminalConnected && (
+            <span className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-blue-50 dark:bg-blue-950/60 border border-blue-200/80 dark:border-blue-800 text-xs font-bold text-blue-700 dark:text-blue-300">
+              <Store className="h-3.5 w-3.5" />
+              <span className="max-w-[180px] truncate">{currentDb.shop.name}</span>
+            </span>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center justify-end gap-2">
@@ -253,29 +317,26 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({
             )}
           </button>
 
-          <label
-            htmlFor="shop-tenant-select"
-            className="hidden sm:inline text-xs font-semibold text-slate-500 dark:text-slate-400 whitespace-nowrap"
-          >
-            Active Tenant
-          </label>
-          <select
-            id="shop-tenant-select"
-            value={activeShopId}
-            onChange={(e) => {
-              setPinInput('');
-              setSelectedStaffForPin(null);
-              setErrorMsg('');
-              onSelectShop(e.target.value);
-            }}
-            className="h-10 rounded-full border border-slate-300/80 dark:border-slate-700 bg-white/90 dark:bg-slate-900/90 px-4 text-xs sm:text-sm font-semibold text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500 shadow-xs"
-          >
-            {shops.map((s) => (
-              <option key={s.shop_id} value={s.shop_id}>
-                {s.shop_id} — {s.name} ({s.branch}){s.businessType === 'mart_grocery' ? ' · Mart POS' : ''}
-              </option>
-            ))}
-          </select>
+          {isTerminalConnected && (
+            <button
+              type="button"
+              onClick={() => {
+                playPosBeep('tap');
+                setPinInput('');
+                setSelectedStaffForPin(null);
+                setErrorMsg('');
+                setConnectShopName('');
+                setConnectLicenseKey('');
+                setConnectError('');
+                onDisconnectShop();
+              }}
+              className="h-10 px-3.5 rounded-full btn-3d-surface text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              title="Disconnect this shop and sign in to a different Shop Name & License Key"
+            >
+              <ArrowLeftRight className="h-3.5 w-3.5 text-slate-600 dark:text-slate-300" />
+              <span>Switch Shop</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -290,18 +351,20 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({
             <span className="hidden md:inline">Remote Analytics</span>
           </button>
 
-          <button
-            type="button"
-            onClick={() => {
-              playPosBeep('tap');
-              onOpenWebsite();
-            }}
-            className="h-10 px-3.5 rounded-full btn-3d-surface text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0"
-            title="Open connected online storefront website"
-          >
-            <Globe className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
-            <span className="hidden md:inline">Online Website</span>
-          </button>
+          {isTerminalConnected && canCreateBranch && (
+            <button
+              type="button"
+              onClick={() => {
+                playPosBeep('tap');
+                onOpenWebsite();
+              }}
+              className="h-10 px-3.5 rounded-full btn-3d-surface text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              title="Open connected online storefront website (Provider Admin)"
+            >
+              <Globe className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+              <span className="hidden md:inline">Online Website</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -316,7 +379,7 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({
             <span className="hidden md:inline">Provider Admin</span>
           </button>
 
-          {canCreateBranch ? (
+          {canCreateBranch && (
             <button
               type="button"
               onClick={() => {
@@ -328,29 +391,259 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({
               <Plus className="h-4 w-4" />
               <span>New Shop Wizard</span>
             </button>
-          ) : (
-            <button
-              type="button"
-              onClick={() => {
-                playPosBeep('tap');
-                onOpenLicensePortal();
-              }}
-              title="Only Master Provider Admin can add a new shop or branch"
-              className="h-10 px-3.5 rounded-full btn-3d-surface text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0"
-            >
-              <Lock className="h-3.5 w-3.5 text-slate-500" />
-              <span className="hidden sm:inline">Add Branch (Master Only)</span>
-            </button>
           )}
         </div>
       </header>
 
       {/* Main Split Entry Workspace */}
-      <main className="flex-1 flex items-center justify-center p-6">
+      <main className="flex-1 flex items-center justify-center p-3 sm:p-6">
+        {!isTerminalConnected ? (
+          <div className="w-full max-w-4xl grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
+            {/* Left Security Overview Card */}
+            <section className="lg:col-span-5 glass-bubble-panel rounded-[28px] p-6 flex flex-col justify-between">
+              <div className="space-y-4">
+                <div className="h-14 w-14 rounded-[18px] btn-3d-primary flex items-center justify-center text-2xl font-black">
+                  T
+                </div>
+                <div>
+                  <div className="inline-flex items-center gap-1.5 text-xs font-bold text-blue-600 dark:text-blue-400">
+                    <ShieldCheck className="h-4 w-4" />
+                    <span>Isolated Multi-Shop Terminal</span>
+                  </div>
+                  <h1 className="mt-1.5 text-2xl font-extrabold text-slate-900 dark:text-white tracking-tight leading-tight">
+                    Sign In to Your Shop
+                  </h1>
+                  <p className="mt-2 text-xs sm:text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
+                    Enter your registered <strong>Shop Name</strong> and <strong>License Key</strong> to load only your shop&apos;s POS register, menu catalog, and analytics.
+                  </p>
+                </div>
+
+                <div className="pt-3 border-t border-slate-200/70 dark:border-slate-800 space-y-2.5 text-xs text-slate-600 dark:text-slate-300">
+                  <div className="flex items-start gap-2.5">
+                    <span className="h-5 w-5 rounded-full bg-blue-600 text-white text-[11px] font-bold flex items-center justify-center shrink-0 mt-0.5">
+                      1
+                    </span>
+                    <span>Enter the exact Shop Name &amp; Key provided by your Trivox administrator.</span>
+                  </div>
+                  <div className="flex items-start gap-2.5">
+                    <span className="h-5 w-5 rounded-full bg-blue-600 text-white text-[11px] font-bold flex items-center justify-center shrink-0 mt-0.5">
+                      2
+                    </span>
+                    <span>Unlock your register with your 4-digit staff PIN (default new shop PIN: 1234).</span>
+                  </div>
+                  <div className="flex items-start gap-2.5">
+                    <span className="h-5 w-5 rounded-full bg-blue-600 text-white text-[11px] font-bold flex items-center justify-center shrink-0 mt-0.5">
+                      3
+                    </span>
+                    <span>Upload your custom Menu File (JSON/CSV) in Inventory to load your shop&apos;s items.</span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="mt-6 pt-4 border-t border-slate-200/70 dark:border-slate-800 flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+                <span className="flex items-center gap-1.5">
+                  <Lock className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                  <span>Private shop workspace · zero shared tenants</span>
+                </span>
+              </div>
+            </section>
+
+            {/* Right Shop Name + License Key Connection Form */}
+            <section className="lg:col-span-7 glass-bubble-panel rounded-[28px] p-6 sm:p-8 flex flex-col justify-center">
+              <div className="border-b border-slate-200/70 dark:border-slate-800 pb-4 mb-5">
+                <h2 className="text-lg font-extrabold text-slate-900 dark:text-white tracking-tight">
+                  Shop Access Verification
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Each shop has its own private database &amp; menu protected by its License Key
+                </p>
+              </div>
+
+              {connectError && (
+                <div
+                  role="alert"
+                  className="mb-4 rounded-2xl border border-rose-200 dark:border-rose-800 bg-rose-50/90 dark:bg-rose-950/60 px-4 py-3 text-xs sm:text-sm font-medium text-rose-700 dark:text-rose-300"
+                >
+                  {connectError}
+                </div>
+              )}
+
+              <form onSubmit={handleConnectSubmit} className="space-y-4">
+                <div>
+                  <label
+                    htmlFor="shop-connect-name"
+                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5"
+                  >
+                    Shop Name *
+                  </label>
+                  <div className="relative">
+                    <Store className="h-4 w-4 text-slate-400 absolute left-4 top-1/2 -translate-y-1/2" />
+                    <input
+                      id="shop-connect-name"
+                      type="text"
+                      required
+                      autoComplete="organization"
+                      value={connectShopName}
+                      onChange={(e) => setConnectShopName(e.target.value)}
+                      placeholder="e.g. Lahore Fried Chicken"
+                      className="w-full h-12 rounded-2xl border border-slate-300/80 dark:border-slate-700 bg-white/95 dark:bg-slate-900/95 pl-11 pr-4 text-sm font-semibold text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="shop-connect-key"
+                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5"
+                  >
+                    License Key *
+                  </label>
+                  <div className="relative">
+                    <KeyRound className="h-4 w-4 text-slate-400 absolute left-4 top-1/2 -translate-y-1/2" />
+                    <input
+                      id="shop-connect-key"
+                      type="text"
+                      required
+                      autoComplete="off"
+                      spellCheck={false}
+                      value={connectLicenseKey}
+                      onChange={(e) => setConnectLicenseKey(normalizeLicenseKey(e.target.value))}
+                      placeholder="TRVX-XXXXX-XXXXX-XXXXX"
+                      className="w-full h-12 rounded-2xl border border-slate-300/80 dark:border-slate-700 bg-white/95 dark:bg-slate-900/95 pl-11 pr-4 font-mono text-sm font-bold tracking-wider text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    />
+                  </div>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={connectBusy}
+                  className="h-12 w-full rounded-full btn-3d-primary text-sm font-bold flex items-center justify-center gap-2 disabled:opacity-60"
+                >
+                  <KeyRound className="h-4 w-4" />
+                  <span>{connectBusy ? 'Verifying Shop License...' : 'Verify & Open Shop POS'}</span>
+                </button>
+              </form>
+
+              <div className="mt-5 pt-4 border-t border-slate-200/70 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+                <span>Need a new Shop Name &amp; License Key?</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    playPosBeep('tap');
+                    onOpenLicensePortal();
+                  }}
+                  className="font-bold text-blue-600 dark:text-blue-400 hover:underline"
+                >
+                  Open Provider Admin
+                </button>
+              </div>
+            </section>
+          </div>
+        ) : (
         <div className="w-full max-w-5xl grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
           {/* Left Tenant Info & Quick Staff Bubble Cards */}
           <section className="lg:col-span-5 glass-bubble-panel rounded-[28px] p-6 flex flex-col justify-between">
             <div>
+              {justConnectedHint && (
+                <div className="mb-4 rounded-2xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50/90 dark:bg-emerald-950/50 p-3.5 text-xs space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-extrabold text-emerald-800 dark:text-emerald-300 flex items-center gap-1.5">
+                      <CheckCircle2 className="h-4 w-4 shrink-0" />
+                      <span>
+                        {justConnectedHint.restoredFrom === 'cloud'
+                          ? 'Shop, Live Data & Cloud Backups Restored!'
+                          : justConnectedHint.restoredFrom === 'server'
+                          ? 'Shop Connected & Full Server Backup Restored!'
+                          : justConnectedHint.restoredFrom === 'vault'
+                          ? 'Shop Connected & Vault Data Restored!'
+                          : 'Shop Connected!'}
+                      </span>
+                    </span>
+                    {onDismissConnectedHint && (
+                      <button
+                        type="button"
+                        onClick={onDismissConnectedHint}
+                        className="text-[11px] font-bold text-emerald-700 dark:text-emerald-300 hover:underline"
+                      >
+                        Dismiss
+                      </button>
+                    )}
+                  </div>
+                  <p className="text-emerald-800 dark:text-emerald-200 leading-relaxed">
+                    {justConnectedHint.restoredFrom === 'cloud'
+                      ? 'Your menu, logo, custom QR, orders, expenses, shifts & backups were restored automatically. Previous devices stay logged in.'
+                      : justConnectedHint.restoredFrom === 'server'
+                      ? 'Your full shop database, staff, orders, shifts, logo & QR were restored from server backup. Previous devices stay logged in.'
+                      : justConnectedHint.restoredFrom === 'vault'
+                      ? 'Your menu, logo, custom QR, tables, recent orders, expenses & shifts were restored automatically. Previous devices stay logged in — connect Google Cloud below to merge older history & cloud backups.'
+                      : 'Previous devices stay logged in. Upload your menu in Inventory after signing in, or restore an existing backup from Google Cloud.'}{' '}
+                    {justConnectedHint.restoredCounts && (
+                      <span className="font-mono font-bold block mt-1">
+                        Synced: {justConnectedHint.restoredCounts.items} items ·{' '}
+                        {justConnectedHint.restoredCounts.orders} orders ·{' '}
+                        {justConnectedHint.restoredCounts.shifts} shifts ·{' '}
+                        {justConnectedHint.restoredCounts.expenses} expenses ·{' '}
+                        {justConnectedHint.restoredCounts.customers} customers
+                      </span>
+                    )}
+                    <span className="block mt-1">
+                      Default Owner PIN: <strong className="font-mono">{justConnectedHint.defaultPin}</strong>{' '}
+                      (<code className="font-mono">{justConnectedHint.defaultUsername}</code> /{' '}
+                      <code className="font-mono">{justConnectedHint.defaultPassword}</code>).
+                    </span>
+                  </p>
+                  {onRestoreCloudBackup && justConnectedHint.restoredFrom !== 'cloud' && (
+                    <button
+                      type="button"
+                      disabled={cloudRestoreBusy}
+                      onClick={() => {
+                        playPosBeep('tap');
+                        setCloudRestoreBusy(true);
+                        setCloudRestoreFeedback(null);
+                        onRestoreCloudBackup()
+                          .then((res) => {
+                            setCloudRestoreFeedback({ ok: res.ok, text: res.message });
+                            playPosBeep(res.ok ? 'settle' : 'error');
+                          })
+                          .catch((err) => {
+                            setCloudRestoreFeedback({
+                              ok: false,
+                              text: formatCloudAuthError(err),
+                            });
+                            playPosBeep('error');
+                          })
+                          .finally(() => setCloudRestoreBusy(false));
+                      }}
+                      className="h-9 px-3.5 rounded-full btn-3d-primary text-[11px] font-bold inline-flex items-center gap-1.5"
+                    >
+                      <CloudDownload className="h-3.5 w-3.5" />
+                      <span>
+                        {cloudRestoreBusy
+                          ? 'Checking Google Cloud...'
+                          : 'Restore Full Old Backup from Google'}
+                      </span>
+                    </button>
+                  )}
+                  {cloudRestoreFeedback && (
+                    <div
+                      className={`rounded-xl px-2.5 py-1.5 text-[11px] font-semibold ${
+                        cloudRestoreFeedback.ok
+                          ? 'bg-emerald-100 dark:bg-emerald-900/60 text-emerald-900 dark:text-emerald-100'
+                          : 'bg-rose-100 dark:bg-rose-900/60 text-rose-800 dark:text-rose-200'
+                      }`}
+                    >
+                      {cloudRestoreFeedback.text}
+                    </div>
+                  )}
+                  {!cloudRestoreFeedback?.ok && (
+                    <AuthDomainFixHint
+                      forced={Boolean(getAuthDomainBlockedHost())}
+                      message={cloudRestoreFeedback?.text}
+                    />
+                  )}
+                </div>
+              )}
+
               <div className="flex items-start gap-3.5">
                 {currentDb.shop.logoDataUrl ? (
                   <img
@@ -542,8 +835,8 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({
             )}
 
             {authTab === 'pin' ? (
-              <div className="flex-1 flex flex-col items-center justify-center py-4">
-                <div className="rounded-[30px] bg-slate-100/65 dark:bg-slate-900/50 border border-slate-200/75 dark:border-slate-800/80 px-8 py-6 flex flex-col items-center">
+              <div className="flex-1 flex flex-col items-center justify-center py-2 sm:py-4">
+                <div className="rounded-[30px] bg-slate-100/65 dark:bg-slate-900/50 border border-slate-200/75 dark:border-slate-800/80 px-4 sm:px-8 py-5 sm:py-6 flex flex-col items-center">
                   {/* iPhone Passcode Dot Track */}
                   <div className="mb-2.5 text-xs font-semibold text-slate-500 dark:text-slate-400 flex items-center gap-2">
                     <span>
@@ -681,6 +974,7 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({
             )}
           </section>
         </div>
+        )}
       </main>
 
       {/* New Shop Onboarding Wizard Modal */}

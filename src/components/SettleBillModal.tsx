@@ -3,6 +3,7 @@ import {
   Award,
   Banknote,
   CheckCircle2,
+  Coins,
   CreditCard,
   Delete,
   HeartHandshake,
@@ -43,6 +44,7 @@ interface SettleBillModalProps {
     loyaltyDiscountAmount: number;
     tipAmount: number;
     finalGrandTotal: number;
+    roundOffAmount?: number;
   }) => void;
 }
 
@@ -76,6 +78,8 @@ export const SettleBillModal: React.FC<SettleBillModalProps> = ({
   const [customTipAmount, setCustomTipAmount] = useState<string>('');
   const [guestSplitCount, setGuestSplitCount] = useState(1);
   const [customSplitGuests, setCustomSplitGuests] = useState('5');
+  const [roundOffEnabled, setRoundOffEnabled] = useState(false);
+  const [roundOffStep, setRoundOffStep] = useState<1 | 5 | 10>(5);
 
   const matchedCustomer = useMemo(() => {
     const cleaned = customerPhone.replace(/\s+/g, '');
@@ -101,6 +105,11 @@ export const SettleBillModal: React.FC<SettleBillModalProps> = ({
   }, [customTipAmount, tipPercent, subtotal]);
 
   const finalGrandTotal = roundMoney(baseAfterLoyalty + tipAmount);
+  const payableTotal = useMemo(() => {
+    if (!roundOffEnabled) return finalGrandTotal;
+    return roundMoney(Math.round(finalGrandTotal / roundOffStep) * roundOffStep);
+  }, [roundOffEnabled, roundOffStep, finalGrandTotal]);
+  const roundOffDelta = roundMoney(payableTotal - finalGrandTotal);
 
   const [payments, setPayments] = useState<PaymentSplit[]>([
     { id: 'pay-row-1', method: 'cash', amount: Math.ceil(finalGrandTotal) },
@@ -109,22 +118,28 @@ export const SettleBillModal: React.FC<SettleBillModalProps> = ({
   const [numpadBuffer, setNumpadBuffer] = useState<string>('');
 
   const validation = useMemo(
-    () => validatePaymentSettlement(finalGrandTotal, payments),
-    [finalGrandTotal, payments]
+    () => validatePaymentSettlement(payableTotal, payments),
+    [payableTotal, payments]
   );
 
   const guestShares = useMemo(
-    () => computeSplitByGuests(finalGrandTotal, guestSplitCount),
-    [finalGrandTotal, guestSplitCount]
+    () => computeSplitByGuests(payableTotal, guestSplitCount),
+    [payableTotal, guestSplitCount]
   );
 
   const quickDenominations = useMemo(() => {
-    const exact = roundMoney(finalGrandTotal);
+    const exact = roundMoney(payableTotal);
     const bills = [500, 1000, 2000, 5000, 10000].filter((b) => b >= exact);
     const nextThousand = Math.ceil(exact / 500) * 500;
     const merged = Array.from(new Set([exact, nextThousand, ...bills])).slice(0, 5);
     return merged;
-  }, [finalGrandTotal]);
+  }, [payableTotal]);
+
+  const syncSingleAutoTender = (nextPayable: number) => {
+    if (payments.length === 1 && numpadBuffer === '') {
+      setPayments([{ ...payments[0], amount: nextPayable }]);
+    }
+  };
 
   const handleSetSinglePayment = (method: PaymentMethod, amount: number) => {
     playPosBeep('tap');
@@ -136,7 +151,7 @@ export const SettleBillModal: React.FC<SettleBillModalProps> = ({
 
   const handleAddSplitRow = () => {
     playPosBeep('tap');
-    const remaining = Math.max(0, roundMoney(finalGrandTotal - validation.paidTotal));
+    const remaining = Math.max(0, roundMoney(payableTotal - validation.paidTotal));
     const newId = `pay-row-${Date.now()}`;
     setPayments((prev) => [...prev, { id: newId, method: 'card', amount: remaining }]);
     setActiveRowId(newId);
@@ -173,7 +188,7 @@ export const SettleBillModal: React.FC<SettleBillModalProps> = ({
       const otherPaid = payments
         .filter((p) => p.id !== targetId)
         .reduce((s, p) => s + p.amount, 0);
-      const exactRemain = roundMoney(Math.max(0, finalGrandTotal - otherPaid));
+      const exactRemain = roundMoney(Math.max(0, payableTotal - otherPaid));
       setNumpadBuffer(String(exactRemain));
       handleUpdateRow(targetId, { amount: exactRemain });
       return;
@@ -266,14 +281,86 @@ export const SettleBillModal: React.FC<SettleBillModalProps> = ({
                 <span>
                   Tax ({shop.taxRate}% {shop.taxMode})
                 </span>
-                <span className="font-mono font-semibold">{formatMoney(taxTotal, shop.currency)}</span>
+                <span className="font-mono font-semibold tabular-nums">{formatMoney(taxTotal, shop.currency)}</span>
               </div>
+              {roundOffEnabled && Math.abs(roundOffDelta) > 0.0001 && (
+                <div className="flex justify-between text-xs text-amber-700 dark:text-amber-400">
+                  <span>Round Off (nearest {roundOffStep})</span>
+                  <span className="font-mono font-semibold tabular-nums">
+                    {roundOffDelta > 0 ? '+' : '-'}
+                    {formatMoney(Math.abs(roundOffDelta), shop.currency)}
+                  </span>
+                </div>
+              )}
               <div className="pt-2 border-t border-slate-200/80 dark:border-slate-700 flex justify-between items-baseline">
                 <span className="text-sm font-extrabold text-slate-900 dark:text-white">Net Payable</span>
-                <span className="font-mono text-2xl font-extrabold text-blue-600 dark:text-blue-400">
-                  {formatMoney(finalGrandTotal, shop.currency)}
+                <span className="font-mono text-2xl font-extrabold text-blue-600 dark:text-blue-400 tabular-nums">
+                  {formatMoney(payableTotal, shop.currency)}
                 </span>
               </div>
+            </div>
+
+            {/* Cash Round Off */}
+            <div className="rounded-[22px] border border-slate-200/80 dark:border-slate-800 bg-white/70 dark:bg-slate-900/50 p-3.5 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-bold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
+                  <Coins className="h-4 w-4 text-amber-600 dark:text-amber-400" />
+                  Cash Round Off
+                </span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={roundOffEnabled}
+                  aria-label="Toggle cash round off"
+                  onClick={() => {
+                    playPosBeep('tap');
+                    const nextEnabled = !roundOffEnabled;
+                    setRoundOffEnabled(nextEnabled);
+                    const nextPayable = nextEnabled
+                      ? roundMoney(Math.round(finalGrandTotal / roundOffStep) * roundOffStep)
+                      : finalGrandTotal;
+                    syncSingleAutoTender(nextPayable);
+                  }}
+                  className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${
+                    roundOffEnabled ? 'bg-blue-600' : 'bg-slate-300 dark:bg-slate-700'
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                      roundOffEnabled ? 'translate-x-6' : 'translate-x-1'
+                    }`}
+                  />
+                </button>
+              </div>
+              <div className="grid grid-cols-3 gap-1.5">
+                {([1, 5, 10] as const).map((step) => {
+                  const active = roundOffEnabled && roundOffStep === step;
+                  return (
+                    <button
+                      key={step}
+                      type="button"
+                      onClick={() => {
+                        playPosBeep('tap');
+                        setRoundOffEnabled(true);
+                        setRoundOffStep(step);
+                        const nextPayable = roundMoney(Math.round(finalGrandTotal / step) * step);
+                        syncSingleAutoTender(nextPayable);
+                      }}
+                      className={`h-8 rounded-full font-mono text-xs font-bold ${
+                        active ? 'btn-3d-primary' : 'btn-3d-surface'
+                      }`}
+                    >
+                      Nearest {step}
+                    </button>
+                  );
+                })}
+              </div>
+              {roundOffEnabled && (
+                <div className="text-[11px] font-mono text-slate-600 dark:text-slate-300 tabular-nums">
+                  Payable {formatMoney(payableTotal, shop.currency)} ({roundOffDelta >= 0 ? '+' : '-'}
+                  {formatMoney(Math.abs(roundOffDelta), shop.currency)} rounding)
+                </div>
+              )}
             </div>
 
             {/* Staff Tip / Gratuity */}
@@ -448,7 +535,7 @@ export const SettleBillModal: React.FC<SettleBillModalProps> = ({
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                   <button
                     type="button"
-                    onClick={() => handleSetSinglePayment('cash', finalGrandTotal)}
+                    onClick={() => handleSetSinglePayment('cash', payableTotal)}
                     className="h-12 rounded-full btn-3d-surface px-3 flex items-center justify-center gap-2 text-xs font-bold"
                   >
                     <Banknote className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
@@ -456,7 +543,7 @@ export const SettleBillModal: React.FC<SettleBillModalProps> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={() => handleSetSinglePayment('card', finalGrandTotal)}
+                    onClick={() => handleSetSinglePayment('card', payableTotal)}
                     className="h-12 rounded-full btn-3d-surface px-3 flex items-center justify-center gap-2 text-xs font-bold"
                   >
                     <CreditCard className="h-4 w-4 text-blue-600 dark:text-blue-400" />
@@ -464,7 +551,7 @@ export const SettleBillModal: React.FC<SettleBillModalProps> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={() => handleSetSinglePayment('bank', finalGrandTotal)}
+                    onClick={() => handleSetSinglePayment('bank', payableTotal)}
                     className="h-12 rounded-full btn-3d-surface px-3 flex items-center justify-center gap-2 text-xs font-bold"
                   >
                     <Landmark className="h-4 w-4 text-sky-600 dark:text-sky-400" />
@@ -472,7 +559,7 @@ export const SettleBillModal: React.FC<SettleBillModalProps> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={() => handleSetSinglePayment('raast', finalGrandTotal)}
+                    onClick={() => handleSetSinglePayment('raast', payableTotal)}
                     className="h-12 rounded-full btn-3d-surface px-3 flex items-center justify-center gap-2 text-xs font-bold"
                   >
                     <Smartphone className="h-4 w-4 text-violet-600 dark:text-violet-400" />
@@ -683,7 +770,8 @@ export const SettleBillModal: React.FC<SettleBillModalProps> = ({
                     redeemPoints,
                     loyaltyDiscountAmount,
                     tipAmount,
-                    finalGrandTotal,
+                    finalGrandTotal: payableTotal,
+                    roundOffAmount: roundOffEnabled && Math.abs(roundOffDelta) > 0.0001 ? roundOffDelta : undefined,
                   });
                 }}
                 className="h-13 w-full rounded-full btn-3d-emerald text-sm font-extrabold flex items-center justify-center gap-2"

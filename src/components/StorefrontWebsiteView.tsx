@@ -20,7 +20,8 @@ import {
   UploadCloud,
   Utensils,
 } from 'lucide-react';
-import { signInWithGooglePopup } from '../firebase';
+import { formatCloudAuthError, signInWithGooglePopup } from '../firebase';
+import { AuthDomainFixHint } from './AuthDomainFixHint';
 import {
   fetchPublicCatalog,
   listPublishedStorefronts,
@@ -55,6 +56,7 @@ interface StorefrontWebsiteViewProps {
   initialShopId?: string;
   lockedToSingleShop?: boolean;
   embedMode?: boolean;
+  isProvider?: boolean;
   onWebsitePublished?: (shopId: string) => void;
   onOpenSetup?: () => void;
   onClose: () => void;
@@ -135,6 +137,7 @@ export const StorefrontWebsiteView: React.FC<StorefrontWebsiteViewProps> = ({
   initialShopId,
   lockedToSingleShop = false,
   embedMode = false,
+  isProvider = false,
   onWebsitePublished,
   onOpenSetup,
   onClose,
@@ -516,7 +519,7 @@ export const StorefrontWebsiteView: React.FC<StorefrontWebsiteViewProps> = ({
       await loadStores(targetDb.shop.websiteSlug || targetDb.shop.shop_id);
       playPosBeep('settle');
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Could not publish store website.');
+      setErrorMsg(formatCloudAuthError(err));
     } finally {
       setPublishing(false);
     }
@@ -524,37 +527,56 @@ export const StorefrontWebsiteView: React.FC<StorefrontWebsiteViewProps> = ({
 
   const handlePlaceOnlineOrder = async () => {
     if (!activeStore || basket.length === 0) return;
-    if (!activeStore.isPublished) {
-      setErrorMsg(
-        'This storefront is in local preview. Click "Publish Website Live" first to accept online cloud orders.'
-      );
-      return;
-    }
     setSubmitting(true);
     setErrorMsg('');
     try {
-      let customer = cloudUser;
-      if (!customer) {
-        customer = await signInWithGooglePopup();
+      let oid = '';
+      if (cloudUser && activeStore.isPublished) {
+        oid = await placeWebsiteOrder({
+          shopId: activeStore.shopId,
+          customer: cloudUser,
+          customerName: customerName.trim() || undefined,
+          customerPhone: customerPhone.trim() || undefined,
+          deliveryAddress: orderType === 'delivery' ? deliveryAddress.trim() || undefined : undefined,
+          orderType,
+          items: basket.map((b) => ({
+            itemId: b.itemId,
+            name: b.name,
+            unitPrice: b.unitPrice,
+            quantity: b.quantity,
+          })),
+          grandTotal,
+          note: [scannedTable ? `Dine-In ${scannedTable}` : '', orderNote.trim()]
+            .filter(Boolean)
+            .join(' · '),
+        });
+      } else {
+        const res = await fetch('/api/orders/website', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            shopId: activeStore.shopId,
+            slug: activeStore.websiteSlug,
+            orderType,
+            customerName: customerName.trim() || 'Online Guest',
+            customerPhone: customerPhone.trim(),
+            deliveryAddress: orderType === 'delivery' ? deliveryAddress.trim() : undefined,
+            tableName: scannedTable || undefined,
+            orderNote: orderNote.trim() || undefined,
+            items: basket.map((b) => ({
+              menuItemId: b.itemId,
+              name: b.name,
+              unitPrice: b.unitPrice,
+              quantity: b.quantity,
+            })),
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data?.ok) {
+          throw new Error(data?.error || 'Unable to submit online order to POS.');
+        }
+        oid = String(data.orderId || `WEB-${Date.now()}`);
       }
-      const oid = await placeWebsiteOrder({
-        shopId: activeStore.shopId,
-        customer,
-        customerName: customerName.trim() || undefined,
-        customerPhone: customerPhone.trim() || undefined,
-        deliveryAddress: orderType === 'delivery' ? deliveryAddress.trim() || undefined : undefined,
-        orderType,
-        items: basket.map((b) => ({
-          itemId: b.itemId,
-          name: b.name,
-          unitPrice: b.unitPrice,
-          quantity: b.quantity,
-        })),
-        grandTotal,
-        note: [scannedTable ? `Dine-In ${scannedTable}` : '', orderNote.trim()]
-          .filter(Boolean)
-          .join(' · '),
-      });
       playPosBeep('settle');
       setOrderSuccessId(oid);
       setBasket([]);
@@ -584,7 +606,7 @@ export const StorefrontWebsiteView: React.FC<StorefrontWebsiteViewProps> = ({
   };
 
   return (
-    <div className="min-h-screen w-full flex flex-col">
+    <div className="min-h-dvh w-full flex flex-col">
       {/* Dedicated Storefront Header */}
       <header className="h-16 glass-bubble-panel border-x-0 border-t-0 px-5 flex items-center justify-between gap-4 shrink-0 z-10">
         <div className="flex items-center gap-3 min-w-0">
@@ -655,7 +677,7 @@ export const StorefrontWebsiteView: React.FC<StorefrontWebsiteViewProps> = ({
             </select>
           )}
 
-          {!embedMode && onOpenSetup && (
+          {!embedMode && isProvider && onOpenSetup && (
             <button
               type="button"
               onClick={() => {
@@ -669,7 +691,7 @@ export const StorefrontWebsiteView: React.FC<StorefrontWebsiteViewProps> = ({
             </button>
           )}
 
-          {!embedMode && matchedLocalShop && !activeStore?.isPublished && (
+          {!embedMode && isProvider && matchedLocalShop && !activeStore?.isPublished && (
             <button
               type="button"
               disabled={publishing}
@@ -718,6 +740,7 @@ export const StorefrontWebsiteView: React.FC<StorefrontWebsiteViewProps> = ({
           {errorMsg && (
             <div className="rounded-2xl border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/60 px-4 py-3 text-xs font-semibold text-rose-700 dark:text-rose-300">
               {errorMsg}
+              <AuthDomainFixHint message={errorMsg} />
             </div>
           )}
 
@@ -787,7 +810,7 @@ export const StorefrontWebsiteView: React.FC<StorefrontWebsiteViewProps> = ({
                   Storefront Website Not Published Yet
                 </h1>
                 <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
-                  The requested store link ({initialShopId}) has not been published online yet. Sign into the shop&apos;s POS terminal and click &quot;Publish Website Live&quot; in Website Setup.
+                  The requested store link ({initialShopId}) is not active yet. Please contact the shop or Trivox provider admin.
                 </p>
               </div>
             )
@@ -1111,12 +1134,10 @@ export const StorefrontWebsiteView: React.FC<StorefrontWebsiteViewProps> = ({
               onClick={handlePlaceOnlineOrder}
               className={`h-11 w-full rounded-full text-xs font-extrabold flex items-center justify-center gap-2 disabled:opacity-50 ${accentTheme.primaryBtn}`}
             >
-              {!cloudUser ? <LogIn className="h-4 w-4" /> : <CheckCircle2 className="h-4 w-4" />}
+              <CheckCircle2 className="h-4 w-4" />
               <span>
                 {submitting
-                  ? 'Sending Order...'
-                  : !cloudUser
-                  ? 'Sign In with Google & Order'
+                  ? 'Sending Order to POS...'
                   : `Place Online Order (${formatMoney(grandTotal, activeStore?.currency || 'PKR')})`}
               </span>
             </button>
@@ -1124,21 +1145,17 @@ export const StorefrontWebsiteView: React.FC<StorefrontWebsiteViewProps> = ({
             {activeStore?.whatsappPhone && basket.length > 0 && (
               <a
                 href={`https://wa.me/${activeStore.whatsappPhone.replace(/\D/g, '')}?text=${encodeURIComponent(
-                  `New Online Order for ${activeStore.name}${
-                    scannedTable ? ` (${scannedTable})` : ''
-                  }:\n${basket
-                    .map(
-                      (b) =>
-                        `${b.quantity}x ${b.name} — ${formatMoney(
-                          b.unitPrice * b.quantity,
-                          activeStore.currency
-                        )}`
-                    )
-                    .join('\n')}\nTotal: ${formatMoney(grandTotal, activeStore.currency)}\nName: ${
-                    customerName || 'Guest'
-                  }\nPhone: ${customerPhone || '-'}\n${
-                    orderType === 'delivery' && deliveryAddress ? `Address: ${deliveryAddress}\n` : ''
-                  }${orderNote ? `Note: ${orderNote}` : ''}`
+                  [
+                    ...basket.map((b) => `${b.quantity}x ${b.name}`),
+                    `Type: ${orderType}`,
+                    scannedTable ? `Table: ${scannedTable}` : '',
+                    `Name: ${customerName || 'Guest'}`,
+                    `Phone: ${customerPhone || '-'}`,
+                    orderType === 'delivery' && deliveryAddress ? `Address: ${deliveryAddress}` : '',
+                    orderNote ? `Note: ${orderNote}` : '',
+                  ]
+                    .filter(Boolean)
+                    .join('\n')
                 )}`}
                 target="_blank"
                 rel="noopener noreferrer"

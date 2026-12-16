@@ -8,6 +8,12 @@ import { execFile, spawn } from 'child_process';
 import { promisify } from 'util';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
+import {
+  parseWhatsAppOrderMessage,
+  type IncomingExternalOrder,
+  type IncomingExternalOrderItem,
+} from './src/services/whatsappOrderService';
+import type { Category, MenuItem, OrderType, TaxMode } from './src/types/pos';
 
 dotenv.config();
 const execFileAsync = promisify(execFile);
@@ -16,6 +22,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
 const DATA_DIR = path.resolve(__dirname, '.data', 'shops');
+const INTEGRATIONS_DIR = path.resolve(__dirname, '.data', 'integrations');
 
 function ensureDataDir() {
   if (!fs.existsSync(DATA_DIR)) {
@@ -23,8 +30,252 @@ function ensureDataDir() {
   }
 }
 
+function ensureIntegrationsDir() {
+  if (!fs.existsSync(INTEGRATIONS_DIR)) {
+    fs.mkdirSync(INTEGRATIONS_DIR, { recursive: true });
+  }
+}
+
 function sanitizeShopId(shopId: string): string {
   return shopId.replace(/[^A-Za-z0-9_-]/g, '');
+}
+
+function resolveIntegrationPath(shopId: string): string | null {
+  const clean = sanitizeShopId(shopId);
+  if (!clean) return null;
+  const resolved = path.resolve(INTEGRATIONS_DIR, `${clean}.json`);
+  if (!resolved.startsWith(INTEGRATIONS_DIR + path.sep)) return null;
+  return resolved;
+}
+
+interface ShopIntegrationRecord {
+  shopId: string;
+  shopName: string;
+  websiteSlug?: string;
+  websiteAddress?: string;
+  allowedOrigins: string[];
+  webhookToken: string;
+  whatsappBusinessNumber?: string;
+  whatsappPhoneNumberId?: string;
+  whatsappVerifyToken?: string;
+  autoLandOnlineOrders: boolean;
+  currency: string;
+  taxRate: number;
+  taxMode: TaxMode;
+  deliveryFee: number;
+  categories: Category[];
+  menuItems: MenuItem[];
+  pendingOrders: IncomingExternalOrder[];
+  processedIds: string[];
+  updatedAt: string;
+}
+
+const shopIntegrations = new Map<string, ShopIntegrationRecord>();
+const orderSseClients = new Map<string, Set<express.Response>>();
+
+function normalizeWebsiteOrigin(rawUrl?: string): string | null {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed) return null;
+  const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  try {
+    const parsed = new URL(withProto);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    return parsed.origin.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function normalizePhoneDigits(raw?: string): string {
+  return (raw || '').replace(/\D+/g, '');
+}
+
+function loadShopIntegrationsFromDisk() {
+  ensureIntegrationsDir();
+  try {
+    const files = fs.readdirSync(INTEGRATIONS_DIR);
+    for (const file of files) {
+      if (!file.endsWith('.json')) continue;
+      const fullPath = path.resolve(INTEGRATIONS_DIR, file);
+      if (!fullPath.startsWith(INTEGRATIONS_DIR + path.sep)) continue;
+      try {
+        const parsed = JSON.parse(fs.readFileSync(fullPath, 'utf-8')) as ShopIntegrationRecord;
+        if (parsed && parsed.shopId) {
+          shopIntegrations.set(parsed.shopId, parsed);
+        }
+      } catch {
+        // Ignore corrupted integration file
+      }
+    }
+  } catch {
+    // Ignore directory read error
+  }
+}
+
+function saveShopIntegration(record: ShopIntegrationRecord) {
+  ensureIntegrationsDir();
+  const targetPath = resolveIntegrationPath(record.shopId);
+  if (!targetPath) return;
+  shopIntegrations.set(record.shopId, record);
+  fs.writeFileSync(targetPath, JSON.stringify(record, null, 2), 'utf-8');
+}
+
+function findIntegrationByShopLookup(params: {
+  shopId?: string;
+  slug?: string;
+  origin?: string;
+  phoneNumberId?: string;
+  displayPhone?: string;
+}): ShopIntegrationRecord | undefined {
+  if (params.shopId) {
+    const clean = sanitizeShopId(params.shopId);
+    if (clean && shopIntegrations.has(clean)) {
+      return shopIntegrations.get(clean);
+    }
+  }
+  const slugLower = (params.slug || '').trim().toLowerCase();
+  if (slugLower) {
+    for (const rec of shopIntegrations.values()) {
+      if ((rec.websiteSlug || '').trim().toLowerCase() === slugLower) return rec;
+    }
+  }
+  const phoneId = (params.phoneNumberId || '').trim();
+  if (phoneId) {
+    for (const rec of shopIntegrations.values()) {
+      if ((rec.whatsappPhoneNumberId || '').trim() === phoneId) return rec;
+    }
+  }
+  const phoneDigits = normalizePhoneDigits(params.displayPhone);
+  if (phoneDigits.length >= 7) {
+    for (const rec of shopIntegrations.values()) {
+      const recDigits = normalizePhoneDigits(rec.whatsappBusinessNumber);
+      if (recDigits && (recDigits.endsWith(phoneDigits) || phoneDigits.endsWith(recDigits))) {
+        return rec;
+      }
+    }
+  }
+  const originLower = (params.origin || '').trim().toLowerCase();
+  if (originLower) {
+    for (const rec of shopIntegrations.values()) {
+      if (rec.allowedOrigins.includes(originLower)) return rec;
+    }
+  }
+  return undefined;
+}
+
+function verifyWhatsAppSignature(
+  rawBody: Buffer | undefined,
+  signatureHeader: string | undefined,
+  appSecret: string
+): boolean {
+  if (!appSecret) return true;
+  if (!rawBody || !signatureHeader || !signatureHeader.startsWith('sha256=')) {
+    return false;
+  }
+  const expected =
+    'sha256=' + crypto.createHmac('sha256', appSecret).update(rawBody).digest('hex');
+  const a = Buffer.from(expected, 'utf8');
+  const b = Buffer.from(signatureHeader, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function applyWebsiteCorsHeaders(
+  req: express.Request,
+  res: express.Response,
+  record?: ShopIntegrationRecord
+) {
+  const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.toLowerCase() : '';
+  const hostOrigin = req.headers.host
+    ? `${req.protocol || 'http'}://${req.headers.host}`.toLowerCase()
+    : '';
+
+  if (reqOrigin) {
+    const isSameHost = hostOrigin && reqOrigin === hostOrigin;
+    const isAllowedDomain = record ? record.allowedOrigins.includes(reqOrigin) : false;
+    const providedKey =
+      (typeof req.headers['x-trivox-shop-key'] === 'string' && req.headers['x-trivox-shop-key'].trim()) ||
+      '';
+    const hasValidKey = Boolean(
+      record &&
+        providedKey &&
+        record.webhookToken &&
+        providedKey.length === record.webhookToken.length &&
+        crypto.timingSafeEqual(Buffer.from(providedKey), Buffer.from(record.webhookToken))
+    );
+
+    if (isSameHost || isAllowedDomain || hasValidKey) {
+      res.setHeader('Access-Control-Allow-Origin', req.headers.origin as string);
+      res.setHeader('Vary', 'Origin');
+    }
+  }
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Trivox-Shop-Key');
+}
+
+function enqueueExternalOrder(record: ShopIntegrationRecord, order: IncomingExternalOrder): boolean {
+  if (record.processedIds.includes(order.id)) {
+    return false;
+  }
+  record.processedIds.push(order.id);
+  if (record.processedIds.length > 300) {
+    record.processedIds = record.processedIds.slice(-300);
+  }
+  record.pendingOrders.push(order);
+  if (record.pendingOrders.length > 200) {
+    record.pendingOrders = record.pendingOrders.slice(-200);
+  }
+  record.updatedAt = new Date().toISOString();
+  saveShopIntegration(record);
+
+  const clients = orderSseClients.get(record.shopId);
+  if (clients && clients.size > 0) {
+    const payload = `event: new_order\ndata: ${JSON.stringify(order)}\n\n`;
+    for (const client of clients) {
+      try {
+        client.write(payload);
+      } catch {
+        // Broken SSE pipe cleaned up on close
+      }
+    }
+  }
+  return true;
+}
+
+function buildWebsiteEmbedSnippet(baseUrl: string, shopId: string, webhookToken: string): string {
+  return `<script>
+// ButterPOS Pro / Trivox Auto-Land Checkout Connector
+async function sendOrderToPOS(order) {
+  const res = await fetch("${baseUrl}/api/orders/website", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Trivox-Shop-Key": "${webhookToken}"
+    },
+    body: JSON.stringify({
+      shopId: "${shopId}",
+      orderType: order.orderType || "delivery", // "delivery" | "takeaway" | "dine_in"
+      customerName: order.customerName,
+      customerPhone: order.customerPhone,
+      deliveryAddress: order.deliveryAddress || "",
+      orderNote: order.orderNote || "",
+      items: order.items // [{ menuItemId or name/sku, quantity }]
+    })
+  });
+  return res.json();
+}
+</script>`;
+}
+
+function resolveRequestBaseUrl(req: express.Request): string {
+  const envUrl = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+  if (envUrl && envUrl !== 'MY_APP_URL') return envUrl;
+  const proto =
+    (typeof req.headers['x-forwarded-proto'] === 'string'
+      ? req.headers['x-forwarded-proto'].split(',')[0].trim()
+      : req.protocol) || 'http';
+  const host = req.headers.host || `localhost:${PORT}`;
+  return `${proto}://${host}`;
 }
 
 function isSafePrivateLanIp(ip: string): boolean {
@@ -121,140 +372,29 @@ function isPlaceholderPrinterName(name?: string): boolean {
   return PLACEHOLDER_PRINTER_NAMES.has((name || '').trim().toLowerCase());
 }
 
-export interface OsPrinterRecord {
-  name: string;
-  port?: string;
-  driver?: string;
-  /** 'spooler' = Windows/CUPS printer queue, 'usb_pnp' = raw Plug-and-Play USB hardware device */
-  source?: 'spooler' | 'usb_pnp';
-  usb?: boolean;
-}
-
-/** Matches every popular thermal / POS / receipt printer brand + generic USB printing devices. */
-const USB_PRINTER_KEYWORDS =
-  /printer|printing support|usbprint|thermal receipt|receipt|\bpos\b|dtp|xprinter|fujitsu|epson|bixolon|citizen|rongta|zj-?pos|mtp|pt-?210|srp-|tm-t|tsp|gprinter|escpos|star\b|clover|qunli|xiaoe|vision-tech/i;
-
-/** False positives to drop (ACPI thermal sensors, batteries, etc. share words with printer keywords). */
-const USB_PRINTER_FALSE_POSITIVES =
-  /acpi|thermal zone|cooling|processor|battery|sensor|graphics|display|monitor|hub\b|no printer attached|virtual printer/i;
-
-/** Does this PnP device id really point at USB hardware? */
-function isUsbHardwareId(id?: string): boolean {
-  return /^(usb|vid_|\\usb#)/i.test((id || '').trim());
-}
-
-let pnpCache: { at: number; rows: OsPrinterRecord[] } | null = null;
-const PNP_CACHE_MS = 60000;
-
-/**
- * Enumerate physically connected USB printer hardware on Windows even when the
- * printer has NO Windows print queue / driver installed yet (e.g. Fujitsu DTP-220
- * plugged in with a plain USB cable). Uses PnP device classes (Printer, USB, Ports)
- * plus Win32_PnPEntity as a second pass so nothing gets missed.
- */
-async function listWindowsUsbPnpPrinters(): Promise<OsPrinterRecord[]> {
-  if (pnpCache && Date.now() - pnpCache.at < PNP_CACHE_MS) return pnpCache.rows;
-  const psScript = `
-$ErrorActionPreference='SilentlyContinue'
-$kw='printer|printing support|usbprint|thermal|receipt|\\bpos\\b|dtp|xprinter|fujitsu|epson|bixolon|citizen|rongta|zj-?pos|mtp|pt-?210|srp-|tm-t|tsp|gprinter|escpos|star|clover|qunli'
-$bad='acpi|thermal zone|cooling|processor|battery|sensor|graphics|display|monitor|no printer attached|virtual printer'
-$rows = @()
-Get-PnpDevice -Class Printer,USB,Ports -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'OK' -and ($_.FriendlyName -match $kw -or $_.Class -eq 'Printer') -and $_.FriendlyName -notmatch $bad } | ForEach-Object {
-  $rows += [pscustomobject]@{ Name = $_.FriendlyName; Class = [string]$_.Class; Id = [string]$_.InstanceId }
-}
-Get-CimInstance Win32_PnPEntity -ErrorAction SilentlyContinue | Where-Object { $_.ConfigManagerErrorCode -eq 0 -and ($_.Name -match $kw -or $_.PNPClass -eq 'Printer' -or $_.Name -match 'USB Printing Support') -and $_.Name -notmatch $bad } | ForEach-Object {
-  $rows += [pscustomobject]@{ Name = $_.Name; Class = [string]$_.PNPClass; Id = [string]$_.DeviceID }
-}
-$unique = @($rows | Where-Object { $_.Name } | Sort-Object Name -Unique)
-if ($unique.Count -gt 0) { ConvertTo-Json -InputObject $unique -Compress } else { '[]' }
-`;
-  try {
-    const { stdout } = await execFileAsync(
-      'powershell',
-      ['-NoProfile', '-NonInteractive', '-Command', psScript],
-      { timeout: 12000 }
-    );
-    const parsed = JSON.parse(stdout || '[]');
-    const arr = Array.isArray(parsed) ? parsed : [parsed];
-    const rows = arr
-      .filter((item) => item && item.Name)
-      .map((item) => ({
-        name: String(item.Name).trim(),
-        driver: 'USB PnP Hardware Device',
-        port: item.Id ? String(item.Id).slice(0, 80) : 'USB',
-        source: 'usb_pnp' as const,
-        usb: true,
-      }));
-    if (rows.length > 0) pnpCache = { at: Date.now(), rows };
-    return rows;
-  } catch {
-    // PnP module unavailable (Server Core / sandbox) — spooler listing still works
-    return pnpCache?.rows || [];
-  }
-}
-
-let osPrinterCache: { at: number; rows: OsPrinterRecord[] } | null = null;
-const OS_PRINTER_CACHE_MS = 20000;
-
-async function listSystemOsPrinters(forceRefresh = false): Promise<OsPrinterRecord[]> {
-  if (!forceRefresh && osPrinterCache && Date.now() - osPrinterCache.at < OS_PRINTER_CACHE_MS) {
-    return osPrinterCache.rows;
-  }
-  const results: OsPrinterRecord[] = [];
+async function listSystemOsPrinters(): Promise<Array<{ name: string; port?: string; driver?: string }>> {
+  const results: Array<{ name: string; port?: string; driver?: string }> = [];
   try {
     if (process.platform === 'win32') {
-      // Get-Printer + USB PnP enumeration in parallel — each PowerShell call costs ~1.5s startup
-      const [queueRes, pnpDevices] = await Promise.all([
-        execFileAsync(
-          'powershell',
-          [
-            '-NoProfile',
-            '-Command',
-            'Get-Printer | Select-Object Name,DriverName,PortName | ConvertTo-Json -Compress',
-          ],
-          { timeout: 12000 }
-        )
-          .then(({ stdout }) => JSON.parse(stdout || '[]'))
-          .catch(() => [] as unknown),
-        listWindowsUsbPnpPrinters(),
-      ]);
-
-      const arr = Array.isArray(queueRes) ? queueRes : queueRes ? [queueRes] : [];
-      for (const item of arr as Array<Record<string, unknown>>) {
+      const { stdout } = await execFileAsync(
+        'powershell',
+        [
+          '-NoProfile',
+          '-Command',
+          'Get-Printer | Select-Object Name,DriverName,PortName | ConvertTo-Json -Compress',
+        ],
+        { timeout: 2500 }
+      );
+      const parsed = JSON.parse(stdout || '[]');
+      const arr = Array.isArray(parsed) ? parsed : [parsed];
+      for (const item of arr) {
         if (item?.Name) {
           results.push({
             name: String(item.Name),
             driver: item.DriverName ? String(item.DriverName) : undefined,
             port: item.PortName ? String(item.PortName) : undefined,
-            source: 'spooler',
-            usb: /^usb/i.test(String(item.PortName || '')),
           });
         }
-      }
-
-      // Merge raw USB Plug-and-Play hardware so printers without a driver/queue (DTP-220 etc.) still show up
-      for (const dev of pnpDevices) {
-        if (USB_PRINTER_FALSE_POSITIVES.test(dev.name)) continue;
-        const devLower = dev.name.toLowerCase();
-        const dup = results.find((r) => r.name.toLowerCase() === devLower);
-        if (dup) {
-          dup.usb = dup.usb || isUsbHardwareId(dev.port);
-          continue;
-        }
-        // Skip PnP entries already covered by an installed queue (e.g. "HP ... PCL-3" vs queue "HP922A8E (HP ...)")
-        const devTokens = devLower
-          .replace(/[^a-z0-9]+/g, ' ')
-          .split(' ')
-          .filter((t) => t.length > 3);
-        const coveredByQueue =
-          devTokens.length > 0 &&
-          results.some((r) => {
-            const hay = `${r.name} ${r.driver || ''}`.toLowerCase();
-            return devTokens.every((t) => hay.includes(t));
-          });
-        if (coveredByQueue) continue;
-        dev.usb = isUsbHardwareId(dev.port);
-        results.push(dev);
       }
     } else {
       try {
@@ -297,10 +437,6 @@ async function listSystemOsPrinters(forceRefresh = false): Promise<OsPrinterReco
   } catch {
     // OS spooler CLI unavailable in minimal container/sandbox environments
   }
-  // Cache only successful (non-empty) lists so a transient failure retries next call
-  if (results.length > 0) {
-    osPrinterCache = { at: Date.now(), rows: results };
-  }
   return results;
 }
 
@@ -341,176 +477,34 @@ async function sendRawOsSpoolerEscPos(
   }
 
   const osPrinters = await listSystemOsPrinters();
-  const queues = osPrinters.filter(
-    (p) => p.source !== 'usb_pnp' && !VIRTUAL_OS_PRINTER_RE.test(p.name) && !p.name.startsWith('/dev/')
-  );
-  const usbPnpDevices = osPrinters.filter((p) => p.source === 'usb_pnp');
+  const nonVirtual = osPrinters.filter((p) => !VIRTUAL_OS_PRINTER_RE.test(p.name) && !p.name.startsWith('/dev/'));
   const reqLower = requested.toLowerCase();
 
-  // Ordered candidate list — exact driver/port/name matches first, then broad USB/thermal fallbacks
-  const candidates: OsPrinterRecord[] = [];
-  const addCandidate = (p?: OsPrinterRecord | null) => {
-    if (p && !candidates.some((c) => c.name === p.name)) candidates.push(p);
-  };
+  let matched =
+    (!isGeneric && nonVirtual.find((p) => p.name.toLowerCase() === reqLower)) ||
+    (!isGeneric && nonVirtual.find((p) => p.name.toLowerCase().includes(reqLower) || reqLower.includes(p.name.toLowerCase()))) ||
+    (connectionType === 'usb'
+      ? nonVirtual.find((p) => /^usb/i.test(p.port || '')) ||
+        nonVirtual.find((p) => /thermal|pos|80|58|bixolon|epson|xprinter|fujitsu|dtp|star|citizen|rongta/i.test(p.name)) ||
+        nonVirtual[0]
+      : undefined);
 
-  if (!isGeneric && reqLower) {
-    addCandidate(queues.find((p) => p.name.toLowerCase() === reqLower));
-    addCandidate(queues.find((p) => (p.name.toLowerCase().includes(reqLower) || reqLower.includes(p.name.toLowerCase()))));
-    addCandidate(queues.find((p) => (p.driver || '').toLowerCase().includes(reqLower)));
-    addCandidate(queues.find((p) => (p.port || '').toLowerCase() === reqLower));
-    // USB hardware matched by name but has no queue yet — resolve/create it (DTP-220 without driver)
-    const requestedPnp = usbPnpDevices.find(
-      (p) => p.name.toLowerCase().includes(reqLower) || reqLower.includes(p.name.toLowerCase())
-    );
-    if (requestedPnp && candidates.length === 0) {
-      const resolved = await resolveUsbDeviceQueue(requestedPnp, queues);
-      if (resolved) addCandidate(resolved);
-    }
-  }
-
-  if (connectionType === 'usb' || isGeneric) {
-    addCandidate(queues.find((p) => /^usb/i.test(p.port || '')));
-    addCandidate(
-      queues.find((p) =>
-        /thermal|pos|80|58|bixolon|epson|xprinter|fujitsu|dtp|star|citizen|rongta|gprinter|srp|tsp/i.test(p.name)
-      )
-    );
-  }
-
-  // Windows: a fully generic target means "use the OS default printer"
-  if (isGeneric && process.platform === 'win32' && candidates.length === 0) {
-    try {
-      const { stdout } = await execFileAsync(
-        'powershell',
-        ['-NoProfile', '-Command', '(Get-CimInstance Win32_Printer | Where-Object { $_.Default -eq $true }).Name | ConvertTo-Json -Compress'],
-        { timeout: 2500 }
-      );
-      const defName = JSON.parse(stdout || 'null');
-      if (typeof defName === 'string' && defName) addCandidate(queues.find((p) => p.name === defName));
-    } catch {
-      // Default printer query unavailable
-    }
-  }
-
-  if (!isGeneric && connectionType !== 'usb' && candidates.length === 0 && queues.length > 0) {
-    // No explicit match — still try the closest queue by keyword before giving up
-    const escaped = reqLower.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    addCandidate(
-      queues.find((p) => new RegExp(escaped, 'i').test(`${p.name} ${p.driver || ''} ${p.port || ''}`))
-    );
-  }
-
-  if (candidates.length === 0 && process.platform !== 'win32' && queues.length > 0) {
+  if (!matched && process.platform !== 'win32' && nonVirtual.length > 0) {
     try {
       const { stdout } = await execFileAsync('lpstat', ['-d'], { timeout: 1500 });
       const m = /system default destination:\s*([^\s]+)/i.exec(stdout);
       if (m?.[1]) {
-        addCandidate(queues.find((p) => p.name === m[1]) || queues[0]);
-      } else {
-        addCandidate(queues[0]);
+        matched = nonVirtual.find((p) => p.name === m[1]) || nonVirtual[0];
       }
     } catch {
-      addCandidate(queues[0]);
+      matched = nonVirtual[0];
     }
   }
 
-  // Last resort: USB hardware is plugged in but has no Windows queue/driver yet (classic DTP-220 case)
-  if (candidates.length === 0 && process.platform === 'win32' && usbPnpDevices.length > 0) {
-    const target = usbPnpDevices.find((p) => !isPlaceholderPrinterName(p.name)) || usbPnpDevices[0];
-    const created = await ensureWindowsPrinterQueue(target);
-    if (created) addCandidate(created);
+  if (!matched) {
+    return { ok: false, error: 'No physical OS printer queue matched for raw USB/spooler print.' };
   }
 
-  if (candidates.length === 0) {
-    return {
-      ok: false,
-      error: usbPnpDevices.length > 0
-        ? `USB printer hardware detected (${usbPnpDevices.map((p) => p.name).join(', ')}) but no Windows print queue exists. Install the printer driver once in Windows Settings -> Printers & scanners, then retry.`
-        : 'No physical OS printer queue matched for raw USB/spooler print.',
-    };
-  }
-
-  // Try every candidate in order until one accepts the raw job
-  let lastError = '';
-  for (const candidate of candidates) {
-    const attempt = await printViaQueue(candidate, rawBuffer);
-    if (attempt.ok) return attempt;
-    lastError = attempt.error || '';
-  }
-  return { ok: false, error: lastError || 'All matched printers failed to accept the raw ESC/POS job.' };
-}
-
-/**
- * Resolve a raw USB Plug-and-Print device to a printable Windows queue:
- * reuse an existing queue bound to it, otherwise auto-create one (best effort).
- */
-async function resolveUsbDeviceQueue(
-  device: OsPrinterRecord,
-  queues: OsPrinterRecord[]
-): Promise<OsPrinterRecord | null> {
-  const devTokens = device.name
-    .toLowerCase()
-    .split(/[\s_/-]+/)
-    .filter((t) => t.length > 3);
-  const existing = queues.find((q) => {
-    const hay = `${q.name} ${q.driver || ''}`.toLowerCase();
-    return devTokens.some((t) => hay.includes(t));
-  });
-  if (existing) return existing;
-  if (process.platform !== 'win32') return null;
-  return ensureWindowsPrinterQueue(device);
-}
-
-/** Best-effort: create a Windows print queue for a USB printer device that has none yet. */
-async function ensureWindowsPrinterQueue(device: OsPrinterRecord): Promise<OsPrinterRecord | null> {
-  try {
-    const script = `
-$ErrorActionPreference='Stop'
-$name = $env:TRIVOX_NEW_PRINTER_NAME
-if (Get-Printer -Name $name -ErrorAction SilentlyContinue) { Write-Output $name; exit 0 }
-$used = @(Get-Printer -ErrorAction SilentlyContinue | ForEach-Object { [string]$_.PortName })
-$port = $null
-# Prefer a USB port that no other printer queue is using (never hijack another printer's port)
-$port = (Get-CimInstance Win32_PrinterPort -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^USB' -and ($used -notcontains $_.Name) } | Select-Object -First 1).Name
-if (-not $port) {
-  for ($i = 1; $i -le 9; $i++) {
-    $cand = 'USB00' + $i
-    if ($used -notcontains $cand -and -not (Get-CimInstance Win32_PrinterPort -Filter "Name='$cand'" -ErrorAction SilentlyContinue)) { $port = $cand; break }
-  }
-}
-if (-not $port) { throw 'No free USB printer port available' }
-$driver = 'Generic / Text Only'
-if (-not (Get-PrinterDriver -Name $driver -ErrorAction SilentlyContinue)) {
-  $driver = (Get-PrinterDriver -ErrorAction SilentlyContinue | Select-Object -First 1).Name
-}
-if (-not $driver) { throw 'No printer driver available' }
-Add-Printer -Name $name -DriverName $driver -PortName $port -ErrorAction Stop
-Write-Output $name
-`;
-    const safeName = device.name.replace(/[\\/:*?"<>|]/g, '').slice(0, 60) || 'ButterPOS USB Printer';
-    const { stdout } = await execFileAsync(
-      'powershell',
-      ['-NoProfile', '-NonInteractive', '-Command', script],
-      {
-        timeout: 9000,
-        env: { ...process.env, TRIVOX_NEW_PRINTER_NAME: safeName },
-      }
-    );
-    const createdName = (stdout || '').trim().split('\n').pop()?.trim();
-    if (createdName) {
-      return { name: createdName, driver: 'Auto-created USB Queue', port: device.port, source: 'spooler', usb: true };
-    }
-  } catch {
-    // Requires elevation or no driver present — caller reports the actionable error
-  }
-  return null;
-}
-
-/** Raw winspool (Windows) / CUPS lp (macOS/Linux) write for one concrete printer queue. */
-async function printViaQueue(
-  matched: OsPrinterRecord,
-  rawBuffer: Buffer
-): Promise<{ ok: boolean; target?: string; error?: string }> {
   if (process.platform === 'win32') {
     const tmpFile = path.join(
       os.tmpdir(),
@@ -699,275 +693,733 @@ create index if not exists idx_expenses_shop_created on public.expenses(shop_id,
 create index if not exists idx_audit_shop_created on public.audit_logs(shop_id, created_at desc);
 `;
 
-/** Website order persisted by the local backend, polled into the POS by the web orders bell. */
-interface WebOrderStoredRecord {
-  orderId: string;
-  shopId: string;
-  customerUid: string;
-  customerName: string;
-  customerPhone?: string;
-  deliveryAddress?: string;
-  orderType: 'takeaway' | 'delivery';
-  status: 'pending' | 'accepted' | 'completed' | 'cancelled' | 'rejected';
-  items: Array<{ itemId: string; name: string; unitPrice: number; quantity: number }>;
-  grandTotal: number;
-  note?: string;
-  source?: string;
-  createdAtMs: number;
-}
-
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '15mb' }));
+  app.use(
+    express.json({
+      limit: '15mb',
+      verify: (req, _res, buf) => {
+        (req as express.Request & { rawBody?: Buffer }).rawBody = buf;
+      },
+    })
+  );
 
   ensureDataDir();
-
-  // ---------------------------------------------------------------------------
-  // Per-shop Website -> POS order ingestion (API key protected)
-  // Every shop's own website posts orders here; the POS polls and accepts them.
-  // ---------------------------------------------------------------------------
-  const API_KEYS_PATH = path.resolve(__dirname, '.data', 'api-keys.json');
-  const WEB_ORDERS_DIR = path.resolve(__dirname, '.data', 'web-orders');
-
-  interface WebsiteApiKeyRecord {
-    apiKey: string;
-    createdAt: string;
-    rotatedAt?: string;
-  }
-  type WebsiteApiKeyStore = Record<string, WebsiteApiKeyRecord>;
-
-  function loadApiKeyStore(): WebsiteApiKeyStore {
-    try {
-      if (fs.existsSync(API_KEYS_PATH)) {
-        return JSON.parse(fs.readFileSync(API_KEYS_PATH, 'utf-8')) as WebsiteApiKeyStore;
-      }
-    } catch {
-      // Corrupt store — start fresh
-    }
-    return {};
-  }
-
-  function saveApiKeyStore(store: WebsiteApiKeyStore) {
-    fs.mkdirSync(path.dirname(API_KEYS_PATH), { recursive: true });
-    fs.writeFileSync(API_KEYS_PATH, JSON.stringify(store, null, 2), 'utf-8');
-  }
-
-  function generateApiKey(): string {
-    const bytes = crypto.randomBytes(24).toString('hex');
-    return `bpos_live_${bytes}`;
-  }
-
-  function ensureWebOrdersFile(shopId: string): string {
-    fs.mkdirSync(WEB_ORDERS_DIR, { recursive: true });
-    const file = path.join(WEB_ORDERS_DIR, `${shopId}.json`);
-    if (!fs.existsSync(file)) fs.writeFileSync(file, '[]', 'utf-8');
-    return file;
-  }
-
-  function readWebOrders(shopId: string): WebOrderStoredRecord[] {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(ensureWebOrdersFile(shopId), 'utf-8'));
-      return Array.isArray(parsed) ? parsed : [];
-    } catch {
-      return [];
-    }
-  }
-
-  function writeWebOrders(shopId: string, orders: WebOrderStoredRecord[]) {
-    fs.writeFileSync(ensureWebOrdersFile(shopId), JSON.stringify(orders, null, 2), 'utf-8');
-  }
-
-  function keysMatch(provided: string | undefined, expected: string | undefined): boolean {
-    if (!provided || !expected || provided.length !== expected.length) return false;
-    let diff = 0;
-    for (let i = 0; i < provided.length; i++) diff |= provided.charCodeAt(i) ^ expected.charCodeAt(i);
-    return diff === 0;
-  }
-
-  function extractApiKey(req: { header(name: string): string | undefined; query: Record<string, unknown>; body?: Record<string, unknown> }): string | undefined {
-    const headerKey = req.header('x-api-key') || req.header('authorization')?.replace(/^Bearer\s+/i, '');
-    const queryKey = typeof req.query.apiKey === 'string' ? req.query.apiKey : undefined;
-    const bodyKey = req.body && typeof req.body.apiKey === 'string' ? req.body.apiKey : undefined;
-    return headerKey || queryKey || bodyKey;
-  }
-
-  // CORS so each shop's own website (different domain) can POST orders from browser JS
-  app.use('/api/web-orders', (req, res, next) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-API-Key, Authorization');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, OPTIONS');
-    if (req.method === 'OPTIONS') {
-      res.status(204).end();
-      return;
-    }
-    next();
-  });
-
-  /** Create (first time) or fetch this shop's website integration API key. */
-  app.get('/api/shop/:shopId/website-api-key', (req, res) => {
-    const shopId = sanitizeShopId(req.params.shopId);
-    if (!shopId) {
-      res.status(400).json({ ok: false, error: 'Invalid shop_id' });
-      return;
-    }
-    const store = loadApiKeyStore();
-    const existing = store[shopId];
-    if (existing) {
-      res.json({ ok: true, shop_id: shopId, apiKey: existing.apiKey, createdAt: existing.createdAt });
-      return;
-    }
-    const record: WebsiteApiKeyRecord = { apiKey: generateApiKey(), createdAt: new Date().toISOString() };
-    store[shopId] = record;
-    saveApiKeyStore(store);
-    res.json({ ok: true, shop_id: shopId, apiKey: record.apiKey, createdAt: record.createdAt, created: true });
-  });
-
-  /** Rotate (regenerate) or revoke the shop's website API key. */
-  app.post('/api/shop/:shopId/website-api-key', (req, res) => {
-    const shopId = sanitizeShopId(req.params.shopId);
-    if (!shopId) {
-      res.status(400).json({ ok: false, error: 'Invalid shop_id' });
-      return;
-    }
-    const action = String(req.body?.action || 'generate');
-    const store = loadApiKeyStore();
-    if (action === 'revoke') {
-      delete store[shopId];
-      saveApiKeyStore(store);
-      res.json({ ok: true, shop_id: shopId, apiKey: null, revoked: true });
-      return;
-    }
-    const record: WebsiteApiKeyRecord = {
-      apiKey: generateApiKey(),
-      createdAt: store[shopId]?.createdAt || new Date().toISOString(),
-      rotatedAt: new Date().toISOString(),
-    };
-    store[shopId] = record;
-    saveApiKeyStore(store);
-    res.json({ ok: true, shop_id: shopId, apiKey: record.apiKey, rotated: true });
-  });
-
-  /**
-   * POST /api/web-orders/:shopId  — called by the shop's own website.
-   * Auth: X-API-Key header (or ?apiKey= / body.apiKey).
-   */
-  app.post('/api/web-orders/:shopId', (req, res) => {
-    const shopId = sanitizeShopId(req.params.shopId);
-    if (!shopId) {
-      res.status(400).json({ ok: false, error: 'Invalid shop_id' });
-      return;
-    }
-    const store = loadApiKeyStore();
-    const expected = store[shopId]?.apiKey;
-    if (!expected) {
-      res.status(403).json({ ok: false, error: 'No API key generated yet for this shop. Open POS -> Settings -> Website & generate one first.' });
-      return;
-    }
-    if (!keysMatch(extractApiKey(req), expected)) {
-      res.status(401).json({ ok: false, error: 'Invalid or missing X-API-Key for this shop.' });
-      return;
-    }
-
-    const body = req.body || {};
-    const items = Array.isArray(body.items) ? body.items : [];
-    const cleanItems = items
-      .map((raw: Record<string, unknown>, idx: number) => ({
-        itemId: String(raw.itemId || raw.id || `web-item-${idx + 1}`).slice(0, 120),
-        name: String(raw.name || `Item ${idx + 1}`).slice(0, 160),
-        unitPrice: Math.max(0, Number(raw.unitPrice ?? raw.price ?? 0) || 0),
-        quantity: Math.max(1, Math.round(Number(raw.quantity ?? raw.qty ?? 1) || 1)),
-      }))
-      .filter((i: { name: string }) => i.name.trim().length > 0);
-
-    if (cleanItems.length === 0) {
-      res.status(400).json({ ok: false, error: 'Order must contain at least one item: items[] with name, unitPrice, quantity.' });
-      return;
-    }
-
-    const orderType = body.orderType === 'delivery' ? 'delivery' : 'takeaway';
-    const computedTotal = Number(
-      cleanItems.reduce((sum: number, i: { unitPrice: number; quantity: number }) => sum + i.unitPrice * i.quantity, 0).toFixed(2)
-    );
-    const grandTotal = Number.isFinite(Number(body.grandTotal)) && Number(body.grandTotal) > 0
-      ? Number(Number(body.grandTotal).toFixed(2))
-      : computedTotal;
-
-    const orderId = `web-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    const record: WebOrderStoredRecord = {
-      orderId,
-      shopId,
-      customerUid: 'website-api',
-      customerName: String(body.customerName || body.name || 'Website Guest').slice(0, 120),
-      customerPhone: body.customerPhone || body.phone ? String(body.customerPhone || body.phone).slice(0, 40) : undefined,
-      deliveryAddress: orderType === 'delivery' && (body.deliveryAddress || body.address)
-        ? String(body.deliveryAddress || body.address).slice(0, 300)
-        : undefined,
-      orderType,
-      status: 'pending',
-      items: cleanItems,
-      grandTotal,
-      note: body.note ? String(body.note).slice(0, 500) : undefined,
-      source: body.source ? String(body.source).slice(0, 120) : 'shop_website',
-      createdAtMs: Date.now(),
-    };
-
-    const orders = readWebOrders(shopId);
-    orders.unshift(record);
-    writeWebOrders(shopId, orders.slice(0, 300));
-
-    res.json({ ok: true, shop_id: shopId, orderId, status: record.status, grandTotal, itemCount: cleanItems.length });
-  });
-
-  /** POS polls pending website orders here. */
-  app.get('/api/web-orders/:shopId', (req, res) => {
-    const shopId = sanitizeShopId(req.params.shopId);
-    if (!shopId) {
-      res.status(400).json({ ok: false, error: 'Invalid shop_id' });
-      return;
-    }
-    const store = loadApiKeyStore();
-    const expected = store[shopId]?.apiKey;
-    if (!expected || !keysMatch(extractApiKey(req), expected)) {
-      res.status(401).json({ ok: false, error: 'Valid shop API key required (X-API-Key header or ?apiKey=).' });
-      return;
-    }
-    const status = typeof req.query.status === 'string' ? req.query.status : 'pending';
-    const orders = readWebOrders(shopId).filter((o) => (status === 'all' ? true : o.status === status));
-    res.json({ ok: true, shop_id: shopId, orders });
-  });
-
-  /** Update website order status (accepted / completed / cancelled / rejected) from the POS. */
-  app.post('/api/web-orders/:shopId/:orderId/status', (req, res) => {
-    const shopId = sanitizeShopId(req.params.shopId);
-    const orderId = String(req.params.orderId || '');
-    if (!shopId || !orderId) {
-      res.status(400).json({ ok: false, error: 'Invalid shop_id or orderId' });
-      return;
-    }
-    const store = loadApiKeyStore();
-    const expected = store[shopId]?.apiKey;
-    if (!expected || !keysMatch(extractApiKey(req), expected)) {
-      res.status(401).json({ ok: false, error: 'Valid shop API key required (X-API-Key header or ?apiKey=).' });
-      return;
-    }
-    const status = String(req.body?.status || '');
-    if (!['pending', 'accepted', 'completed', 'cancelled', 'rejected'].includes(status)) {
-      res.status(400).json({ ok: false, error: 'status must be pending|accepted|completed|cancelled|rejected' });
-      return;
-    }
-    const orders = readWebOrders(shopId);
-    const target = orders.find((o) => o.orderId === orderId);
-    if (!target) {
-      res.status(404).json({ ok: false, error: 'Order not found' });
-      return;
-    }
-    target.status = status as WebOrderStoredRecord['status'];
-    writeWebOrders(shopId, orders);
-    res.json({ ok: true, shop_id: shopId, orderId, status: target.status });
-  });
+  loadShopIntegrationsFromDisk();
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, service: 'butterpos-pro', timestamp: new Date().toISOString() });
+  });
+
+  // Register/sync shop website address, webhook key, WhatsApp routing & live menu catalog
+  app.post('/api/integrations/register-shop', (req, res) => {
+    const body = req.body || {};
+    const shopId = sanitizeShopId(String(body.shopId || ''));
+    if (!shopId) {
+      res.status(400).json({ ok: false, error: 'Valid shopId is required.' });
+      return;
+    }
+
+    const existing = shopIntegrations.get(shopId);
+    const websiteAddress =
+      typeof body.websiteAddress === 'string'
+        ? body.websiteAddress.trim()
+        : existing?.websiteAddress || '';
+    const customDomain =
+      typeof body.websiteCustomDomain === 'string' ? body.websiteCustomDomain.trim() : '';
+
+    const originSet = new Set<string>();
+    const primaryOrigin = normalizeWebsiteOrigin(websiteAddress);
+    if (primaryOrigin) originSet.add(primaryOrigin);
+    const secondaryOrigin = normalizeWebsiteOrigin(customDomain);
+    if (secondaryOrigin) originSet.add(secondaryOrigin);
+
+    const requestedToken =
+      typeof body.websiteWebhookToken === 'string' ? body.websiteWebhookToken.trim() : '';
+    const webhookToken =
+      requestedToken ||
+      existing?.webhookToken ||
+      `trvx_${crypto.randomBytes(24).toString('hex')}`;
+
+    const record: ShopIntegrationRecord = {
+      shopId,
+      shopName: String(body.shopName || existing?.shopName || shopId),
+      websiteSlug:
+        typeof body.websiteSlug === 'string'
+          ? body.websiteSlug.trim()
+          : existing?.websiteSlug,
+      websiteAddress,
+      allowedOrigins: Array.from(originSet),
+      webhookToken,
+      whatsappBusinessNumber:
+        typeof body.whatsappBusinessNumber === 'string'
+          ? body.whatsappBusinessNumber.trim()
+          : existing?.whatsappBusinessNumber || '',
+      whatsappPhoneNumberId:
+        typeof body.whatsappPhoneNumberId === 'string'
+          ? body.whatsappPhoneNumberId.trim()
+          : existing?.whatsappPhoneNumberId || '',
+      whatsappVerifyToken:
+        typeof body.whatsappVerifyToken === 'string'
+          ? body.whatsappVerifyToken.trim()
+          : existing?.whatsappVerifyToken || '',
+      autoLandOnlineOrders:
+        typeof body.autoLandOnlineOrders === 'boolean'
+          ? body.autoLandOnlineOrders
+          : existing?.autoLandOnlineOrders ?? true,
+      currency: String(body.currency || existing?.currency || 'PKR'),
+      taxRate: Number.isFinite(Number(body.taxRate)) ? Number(body.taxRate) : existing?.taxRate ?? 0,
+      taxMode: body.taxMode === 'inclusive' ? 'inclusive' : existing?.taxMode || 'exclusive',
+      deliveryFee: Number.isFinite(Number(body.deliveryFee))
+        ? Number(body.deliveryFee)
+        : existing?.deliveryFee ?? 0,
+      categories: Array.isArray(body.categories) ? body.categories : existing?.categories || [],
+      menuItems: Array.isArray(body.menuItems) ? body.menuItems : existing?.menuItems || [],
+      pendingOrders: existing?.pendingOrders || [],
+      processedIds: existing?.processedIds || [],
+      updatedAt: new Date().toISOString(),
+    };
+
+    saveShopIntegration(record);
+    const baseUrl = resolveRequestBaseUrl(req);
+    res.json({
+      ok: true,
+      shopId: record.shopId,
+      shopKey: record.webhookToken,
+      webhookUrl: `${baseUrl}/api/orders/website`,
+      whatsappWebhookUrl: `${baseUrl}/api/whatsapp/webhook`,
+      publicMenuUrl: `${baseUrl}/api/integrations/public-menu/${encodeURIComponent(record.shopId)}`,
+      allowedOrigins: record.allowedOrigins,
+      embedSnippet: buildWebsiteEmbedSnippet(baseUrl, record.shopId, record.webhookToken),
+    });
+  });
+
+  app.get('/api/integrations/shop-config/:shopId', (req, res) => {
+    const shopId = sanitizeShopId(req.params.shopId);
+    const record = shopId ? shopIntegrations.get(shopId) : undefined;
+    const baseUrl = resolveRequestBaseUrl(req);
+    if (!record) {
+      res.json({
+        ok: true,
+        registered: false,
+        webhookUrl: `${baseUrl}/api/orders/website`,
+        whatsappWebhookUrl: `${baseUrl}/api/whatsapp/webhook`,
+        publicMenuUrl: `${baseUrl}/api/integrations/public-menu/${encodeURIComponent(shopId || 'shop')}`,
+      });
+      return;
+    }
+    res.json({
+      ok: true,
+      registered: true,
+      shopId: record.shopId,
+      websiteAddress: record.websiteAddress || '',
+      whatsappBusinessNumber: record.whatsappBusinessNumber || '',
+      whatsappPhoneNumberId: record.whatsappPhoneNumberId || '',
+      autoLandOnlineOrders: record.autoLandOnlineOrders,
+      shopKey: record.webhookToken,
+      webhookUrl: `${baseUrl}/api/orders/website`,
+      whatsappWebhookUrl: `${baseUrl}/api/whatsapp/webhook`,
+      publicMenuUrl: `${baseUrl}/api/integrations/public-menu/${encodeURIComponent(record.shopId)}`,
+      allowedOrigins: record.allowedOrigins,
+      embedSnippet: buildWebsiteEmbedSnippet(baseUrl, record.shopId, record.webhookToken),
+    });
+  });
+
+  app.options('/api/integrations/public-menu/:shopId', (req, res) => {
+    const record = findIntegrationByShopLookup({
+      shopId: req.params.shopId,
+      slug: req.params.shopId,
+      origin: typeof req.headers.origin === 'string' ? req.headers.origin : undefined,
+    });
+    applyWebsiteCorsHeaders(req, res, record);
+    res.status(204).end();
+  });
+
+  app.get('/api/integrations/public-menu/:shopId', (req, res) => {
+    const record = findIntegrationByShopLookup({
+      shopId: req.params.shopId,
+      slug: req.params.shopId,
+      origin: typeof req.headers.origin === 'string' ? req.headers.origin : undefined,
+    });
+    if (!record) {
+      res.status(404).json({ ok: false, error: 'Shop menu integration not registered yet.' });
+      return;
+    }
+    applyWebsiteCorsHeaders(req, res, record);
+    res.json({
+      ok: true,
+      shopId: record.shopId,
+      shopName: record.shopName,
+      currency: record.currency,
+      taxRate: record.taxRate,
+      taxMode: record.taxMode,
+      deliveryFee: record.deliveryFee,
+      categories: record.categories,
+      items: record.menuItems
+        .filter((m) => m.available !== false)
+        .map((m) => ({
+          id: m.id,
+          sku: m.sku,
+          name: m.name,
+          categoryId: m.categoryId,
+          price: m.price,
+          variants: m.variants,
+          modifiers: m.modifiers,
+          imageUrl: m.imageUrl,
+        })),
+    });
+  });
+
+  app.options('/api/orders/website', (req, res) => {
+    const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+    const record = findIntegrationByShopLookup({ origin: reqOrigin });
+    if (reqOrigin) {
+      // Allow preflight for registered origins or key-authenticated requests
+      res.setHeader('Access-Control-Allow-Origin', record ? reqOrigin : reqOrigin);
+      res.setHeader('Vary', 'Origin');
+    }
+    res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Trivox-Shop-Key');
+    res.status(204).end();
+  });
+
+  // External Website & Built-in Storefront -> Auto-Land Order directly in POS
+  app.post('/api/orders/website', (req, res) => {
+    const body = req.body || {};
+    const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.toLowerCase() : '';
+    const record = findIntegrationByShopLookup({
+      shopId: typeof body.shopId === 'string' ? body.shopId : undefined,
+      slug: typeof body.slug === 'string' ? body.slug : undefined,
+      origin: reqOrigin || undefined,
+    });
+
+    if (!record) {
+      res.status(404).json({ ok: false, error: 'Shop website integration not found.' });
+      return;
+    }
+
+    applyWebsiteCorsHeaders(req, res, record);
+
+    const headerKey =
+      typeof req.headers['x-trivox-shop-key'] === 'string'
+        ? req.headers['x-trivox-shop-key'].trim()
+        : '';
+    const bodyKey = typeof body.shopKey === 'string' ? body.shopKey.trim() : '';
+    const suppliedKey = headerKey || bodyKey;
+
+    const hostOrigin = req.headers.host
+      ? `${req.protocol || 'http'}://${req.headers.host}`.toLowerCase()
+      : '';
+    const isSameOrigin = Boolean(reqOrigin && hostOrigin && reqOrigin === hostOrigin);
+    const isBoundOrigin = Boolean(reqOrigin && record.allowedOrigins.includes(reqOrigin));
+    const isValidKey = Boolean(
+      suppliedKey &&
+        record.webhookToken &&
+        suppliedKey.length === record.webhookToken.length &&
+        crypto.timingSafeEqual(Buffer.from(suppliedKey), Buffer.from(record.webhookToken))
+    );
+
+    if (!isSameOrigin && !isBoundOrigin && !isValidKey) {
+      res.status(403).json({
+        ok: false,
+        error: 'Unauthorized website origin or invalid X-Trivox-Shop-Key.',
+      });
+      return;
+    }
+
+    const rawItems = Array.isArray(body.items) ? body.items : [];
+    if (rawItems.length === 0) {
+      res.status(400).json({ ok: false, error: 'Order must contain at least one item.' });
+      return;
+    }
+
+    const items: IncomingExternalOrderItem[] = rawItems
+      .map((item: Record<string, unknown>) => ({
+        menuItemId: typeof item.menuItemId === 'string' ? item.menuItemId : undefined,
+        sku: typeof item.sku === 'string' ? item.sku : undefined,
+        name: String(item.name || item.title || 'Item').trim(),
+        quantity: Math.max(0.1, Number(item.quantity) || 1),
+        unitPrice: Number(item.unitPrice ?? item.price ?? 0) || 0,
+        variantName: typeof item.variantName === 'string' ? item.variantName : undefined,
+        modifiers: Array.isArray(item.modifiers) ? item.modifiers : [],
+        kitchenNote: typeof item.kitchenNote === 'string' ? item.kitchenNote : undefined,
+      }))
+      .filter((i: IncomingExternalOrderItem) => i.name.length > 0);
+
+    if (items.length === 0) {
+      res.status(400).json({ ok: false, error: 'No valid order items provided.' });
+      return;
+    }
+
+    const orderType: OrderType =
+      body.orderType === 'delivery' || body.orderType === 'dine_in' ? body.orderType : 'takeaway';
+
+    const externalOrder: IncomingExternalOrder = {
+      id:
+        typeof body.externalOrderId === 'string' && body.externalOrderId.trim()
+          ? `web_${body.externalOrderId.trim()}`
+          : `web_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+      shopId: record.shopId,
+      source: 'website',
+      orderType,
+      customerName: String(body.customerName || 'Website Customer').trim(),
+      customerPhone: String(body.customerPhone || '').trim(),
+      deliveryAddress:
+        typeof body.deliveryAddress === 'string' ? body.deliveryAddress.trim() : undefined,
+      tableName: typeof body.tableName === 'string' ? body.tableName.trim() : undefined,
+      orderNote: typeof body.orderNote === 'string' ? body.orderNote.trim() : undefined,
+      sourceDomain: reqOrigin || record.websiteAddress || 'Built-in Storefront',
+      items,
+      createdAt: new Date().toISOString(),
+    };
+
+    const enqueued = enqueueExternalOrder(record, externalOrder);
+    res.status(201).json({
+      ok: true,
+      orderId: externalOrder.id,
+      shopId: record.shopId,
+      duplicate: !enqueued,
+      message: 'Website order received and pushed directly to POS.',
+    });
+  });
+
+  // Meta WhatsApp Business Cloud API webhook verification
+  app.get('/api/whatsapp/webhook', (req, res) => {
+    const mode = req.query['hub.mode'];
+    const token = String(req.query['hub.verify_token'] || '');
+    const challenge = String(req.query['hub.challenge'] || '');
+
+    const envToken = (process.env.WHATSAPP_VERIFY_TOKEN || '').trim();
+    const shopMatches = Array.from(shopIntegrations.values()).some(
+      (rec) => rec.whatsappVerifyToken && rec.whatsappVerifyToken === token
+    );
+
+    if (mode === 'subscribe' && token && ((envToken && token === envToken) || shopMatches)) {
+      res.status(200).send(challenge);
+      return;
+    }
+    res.status(403).send('Forbidden');
+  });
+
+  // Meta WhatsApp Business Cloud API incoming message webhook -> Auto-Land in POS
+  app.post('/api/whatsapp/webhook', async (req, res) => {
+    const appSecret = (process.env.WHATSAPP_APP_SECRET || '').trim();
+    const rawBody = (req as express.Request & { rawBody?: Buffer }).rawBody;
+    const sig =
+      typeof req.headers['x-hub-signature-256'] === 'string'
+        ? req.headers['x-hub-signature-256']
+        : undefined;
+
+    if (appSecret && !verifyWhatsAppSignature(rawBody, sig, appSecret)) {
+      res.status(401).json({ ok: false, error: 'Invalid X-Hub-Signature-256 signature.' });
+      return;
+    }
+
+    const payload = req.body || {};
+    const entries = Array.isArray(payload.entry) ? payload.entry : [];
+    const landedOrderIds: string[] = [];
+
+    for (const entry of entries) {
+      const changes = Array.isArray(entry?.changes) ? entry.changes : [];
+      for (const change of changes) {
+        const value = change?.value || {};
+        const metadata = value.metadata || {};
+        const phoneNumberId = String(metadata.phone_number_id || '');
+        const displayPhone = String(metadata.display_phone_number || '');
+
+        let record = findIntegrationByShopLookup({ phoneNumberId, displayPhone });
+        if (!record && shopIntegrations.size === 1) {
+          record = Array.from(shopIntegrations.values())[0];
+        }
+        if (!record) continue;
+
+        const contacts = Array.isArray(value.contacts) ? value.contacts : [];
+        const messages = Array.isArray(value.messages) ? value.messages : [];
+
+        for (const msg of messages) {
+          const waFrom = String(msg.from || '').trim();
+          const msgId = String(msg.id || `${Date.now()}_${crypto.randomBytes(3).toString('hex')}`);
+          const contact = contacts.find((c: { wa_id?: string }) => c.wa_id === waFrom) || contacts[0];
+          const contactName = String(contact?.profile?.name || 'WhatsApp Customer').trim();
+
+          let externalOrder: IncomingExternalOrder | null = null;
+
+          if (msg.type === 'order' && Array.isArray(msg.order?.product_items)) {
+            const catalogItems: IncomingExternalOrderItem[] = msg.order.product_items.map(
+              (pi: { product_retailer_id?: string; quantity?: number; item_price?: number }) => {
+                const retailerId = String(pi.product_retailer_id || '').trim();
+                const matched = record!.menuItems.find(
+                  (m) =>
+                    m.id === retailerId ||
+                    m.sku.toLowerCase() === retailerId.toLowerCase()
+                );
+                return {
+                  menuItemId: matched?.id,
+                  sku: matched?.sku || retailerId,
+                  name: matched?.name || retailerId || 'Catalog Item',
+                  quantity: Math.max(0.1, Number(pi.quantity) || 1),
+                  unitPrice: matched?.price ?? Number(pi.item_price || 0),
+                  modifiers: [],
+                };
+              }
+            );
+            if (catalogItems.length > 0) {
+              externalOrder = {
+                id: `wa_${msgId}`,
+                shopId: record.shopId,
+                source: 'whatsapp',
+                orderType: 'takeaway',
+                customerName: contactName,
+                customerPhone: waFrom,
+                whatsappFrom: waFrom,
+                whatsappMessageId: msgId,
+                orderNote: typeof msg.order?.text === 'string' ? msg.order.text : undefined,
+                items: catalogItems,
+                createdAt: new Date().toISOString(),
+              };
+            }
+          } else if (msg.type === 'text' && typeof msg.text?.body === 'string') {
+            const parsed = parseWhatsAppOrderMessage(
+              msg.text.body,
+              record.menuItems,
+              waFrom,
+              contactName
+            );
+            if (parsed.items.length > 0) {
+              externalOrder = {
+                id: `wa_${msgId}`,
+                shopId: record.shopId,
+                source: 'whatsapp',
+                orderType: parsed.orderType,
+                customerName: parsed.customerName,
+                customerPhone: parsed.customerPhone || waFrom,
+                deliveryAddress: parsed.deliveryAddress || undefined,
+                tableName: parsed.tableName || undefined,
+                orderNote: [
+                  parsed.orderNote,
+                  parsed.unmatchedLines.length > 0
+                    ? `Unmatched lines: ${parsed.unmatchedLines.join(' | ')}`
+                    : '',
+                ]
+                  .filter(Boolean)
+                  .join(' — ') || undefined,
+                whatsappFrom: waFrom,
+                whatsappMessageId: msgId,
+                items: parsed.items,
+                createdAt: new Date().toISOString(),
+              };
+            }
+          }
+
+          if (externalOrder && enqueueExternalOrder(record, externalOrder)) {
+            landedOrderIds.push(externalOrder.id);
+
+            const accessToken = (process.env.WHATSAPP_ACCESS_TOKEN || '').trim();
+            const targetPhoneId = phoneNumberId || record.whatsappPhoneNumberId;
+            if (accessToken && targetPhoneId && waFrom) {
+              const itemsText = externalOrder.items
+                .map((i) => `• ${i.quantity}x ${i.name}`)
+                .join('\n');
+              const replyBody = [
+                `Thank you ${externalOrder.customerName}!`,
+                `Your order has been sent directly to ${record.shopName} POS:`,
+                itemsText,
+                `Type: ${externalOrder.orderType.replace('_', ' ').toUpperCase()}`,
+              ].join('\n');
+              fetch(`https://graph.facebook.com/v20.0/${encodeURIComponent(targetPhoneId)}/messages`, {
+                method: 'POST',
+                headers: {
+                  Authorization: `Bearer ${accessToken}`,
+                  'Content-Type': 'application/json',
+                },
+                body: JSON.stringify({
+                  messaging_product: 'whatsapp',
+                  to: waFrom,
+                  type: 'text',
+                  text: { body: replyBody },
+                }),
+              }).catch(() => {
+                // Non-blocking WhatsApp Cloud API confirmation reply
+              });
+            }
+          }
+        }
+      }
+    }
+
+    res.status(200).json({ ok: true, landedOrderIds });
+  });
+
+  // Provider Admin WhatsApp Order Simulator (runs exact same parser & auto-land SSE pipeline)
+  app.post('/api/integrations/whatsapp/simulate', (req, res) => {
+    const body = req.body || {};
+    const shopId = sanitizeShopId(String(body.shopId || ''));
+    const messageText = String(body.message || '').trim();
+    const senderPhone = String(body.customerPhone || '+923001234567').trim();
+    const senderName = String(body.customerName || 'WhatsApp Customer').trim();
+
+    if (!shopId || !messageText) {
+      res.status(400).json({ ok: false, error: 'shopId and message text are required.' });
+      return;
+    }
+
+    const record = shopIntegrations.get(shopId);
+    if (!record) {
+      res.status(404).json({ ok: false, error: 'Register shop website/WhatsApp config first.' });
+      return;
+    }
+
+    const parsed = parseWhatsAppOrderMessage(messageText, record.menuItems, senderPhone, senderName);
+    if (parsed.items.length === 0) {
+      res.status(422).json({
+        ok: false,
+        error: 'Could not match any menu items in that WhatsApp message.',
+        unmatchedLines: parsed.unmatchedLines,
+      });
+      return;
+    }
+
+    const externalOrder: IncomingExternalOrder = {
+      id: `wa_sim_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+      shopId: record.shopId,
+      source: 'whatsapp',
+      orderType: parsed.orderType,
+      customerName: parsed.customerName,
+      customerPhone: parsed.customerPhone || senderPhone,
+      deliveryAddress: parsed.deliveryAddress || undefined,
+      tableName: parsed.tableName || undefined,
+      orderNote: parsed.orderNote || undefined,
+      whatsappFrom: senderPhone,
+      items: parsed.items,
+      createdAt: new Date().toISOString(),
+    };
+
+    enqueueExternalOrder(record, externalOrder);
+    res.json({
+      ok: true,
+      order: externalOrder,
+      unmatchedLines: parsed.unmatchedLines,
+    });
+  });
+
+  // Real-time Server-Sent Events stream for active POS terminals
+  app.get('/api/integrations/orders/stream', (req, res) => {
+    const shopId = sanitizeShopId(String(req.query.shopId || ''));
+    if (!shopId) {
+      res.status(400).json({ ok: false, error: 'shopId query parameter required.' });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const clients = orderSseClients.get(shopId) || new Set<express.Response>();
+    clients.add(res);
+    orderSseClients.set(shopId, clients);
+
+    const record = shopIntegrations.get(shopId);
+    if (record && record.pendingOrders.length > 0) {
+      for (const ord of record.pendingOrders) {
+        res.write(`event: new_order\ndata: ${JSON.stringify(ord)}\n\n`);
+      }
+    } else {
+      res.write(`event: connected\ndata: ${JSON.stringify({ shopId })}\n\n`);
+    }
+
+    const keepAlive = setInterval(() => {
+      try {
+        res.write(': keepalive\n\n');
+      } catch {
+        // Ignore write error
+      }
+    }, 20000);
+
+    req.on('close', () => {
+      clearInterval(keepAlive);
+      const set = orderSseClients.get(shopId);
+      if (set) {
+        set.delete(res);
+        if (set.size === 0) orderSseClients.delete(shopId);
+      }
+    });
+  });
+
+  app.get('/api/integrations/orders/pending', (req, res) => {
+    const shopId = sanitizeShopId(String(req.query.shopId || ''));
+    if (!shopId) {
+      res.status(400).json({ ok: false, error: 'shopId is required.' });
+      return;
+    }
+    const record = shopIntegrations.get(shopId);
+    res.json({
+      ok: true,
+      orders: record ? record.pendingOrders : [],
+    });
+  });
+
+  app.post('/api/integrations/orders/ack', (req, res) => {
+    const body = req.body || {};
+    const shopId = sanitizeShopId(String(body.shopId || ''));
+    const ids = Array.isArray(body.orderIds)
+      ? body.orderIds.map(String)
+      : body.orderId
+        ? [String(body.orderId)]
+        : [];
+    if (!shopId || ids.length === 0) {
+      res.status(400).json({ ok: false, error: 'shopId and orderId/orderIds required.' });
+      return;
+    }
+    const record = shopIntegrations.get(shopId);
+    if (record) {
+      const idSet = new Set(ids);
+      record.pendingOrders = record.pendingOrders.filter((o) => !idSet.has(o.id));
+      record.updatedAt = new Date().toISOString();
+      saveShopIntegration(record);
+    }
+    res.json({ ok: true });
+  });
+
+  app.post('/api/apk/verify-url', async (req, res) => {
+    const rawUrl = String(req.body?.url || '').trim();
+    if (!rawUrl) {
+      res.status(400).json({ ok: false, reachable: false, error: 'APK URL is required.' });
+      return;
+    }
+
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      res.status(400).json({ ok: false, reachable: false, error: 'Invalid APK URL format.' });
+      return;
+    }
+
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      res.status(400).json({ ok: false, reachable: false, error: 'Only HTTP/HTTPS URLs are supported.' });
+      return;
+    }
+
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === '169.254.169.254' ||
+      host === 'metadata.google.internal' ||
+      host.endsWith('.internal')
+    ) {
+      res.status(400).json({ ok: false, reachable: false, error: 'Blocked internal metadata host.' });
+      return;
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8500);
+    try {
+      const probe = await fetch(parsed.toString(), {
+        method: 'GET',
+        redirect: 'follow',
+        headers: {
+          Range: 'bytes=0-16383',
+          'User-Agent': 'TrivoxPOS-APK-Verifier/1.1',
+        },
+        signal: controller.signal,
+      });
+
+      const contentType = (probe.headers.get('content-type') || '').toLowerCase();
+      const contentRange = probe.headers.get('content-range') || '';
+      const rawLength = probe.headers.get('content-length') || '';
+      const totalFromRange = contentRange.match(/\/(\d+)$/)?.[1];
+      const totalBytes = totalFromRange
+        ? Number(totalFromRange)
+        : rawLength
+          ? Number(rawLength)
+          : undefined;
+
+      if (!probe.ok && probe.status !== 206) {
+        res.json({
+          ok: false,
+          reachable: false,
+          normalizedUrl: probe.url || parsed.toString(),
+          contentType,
+          error: `Download URL returned HTTP ${probe.status}. Ensure the APK link is public and active.`,
+        });
+        return;
+      }
+
+      const buf = new Uint8Array(await probe.arrayBuffer());
+      const isZipHeader =
+        buf.length >= 4 &&
+        buf[0] === 0x50 &&
+        buf[1] === 0x4b &&
+        buf[2] === 0x03 &&
+        buf[3] === 0x04;
+
+      const textPreview = Buffer.from(buf.slice(0, 256)).toString('utf8').trim().toLowerCase();
+      const isHtml =
+        contentType.includes('text/html') ||
+        textPreview.startsWith('<!doctype html') ||
+        textPreview.startsWith('<html');
+
+      if (isHtml) {
+        res.json({
+          ok: false,
+          reachable: true,
+          normalizedUrl: probe.url || parsed.toString(),
+          isValidApkZip: false,
+          isHtmlPage: true,
+          contentType,
+          error:
+            'This URL serves an HTML webpage instead of a binary .apk file (Android shows "Corrupt file" when downloading an HTML page as .apk). Use a direct GitHub Releases .apk URL or CDN link.',
+        });
+        return;
+      }
+
+      if (!isZipHeader) {
+        res.json({
+          ok: false,
+          reachable: true,
+          normalizedUrl: probe.url || parsed.toString(),
+          isValidApkZip: false,
+          isHtmlPage: false,
+          contentType,
+          contentLength: totalBytes,
+          error:
+            'File header is not a valid Android APK/ZIP archive (missing PK magic signature). Re-export a signed .apk file and verify the direct link.',
+        });
+        return;
+      }
+
+      if (typeof totalBytes === 'number' && totalBytes > 0 && totalBytes < 100 * 1024) {
+        res.json({
+          ok: false,
+          reachable: true,
+          normalizedUrl: probe.url || parsed.toString(),
+          isValidApkZip: false,
+          contentType,
+          contentLength: totalBytes,
+          error: `APK file is unexpectedly tiny (${Math.round(totalBytes / 1024)} KB) and would fail Android installation.`,
+        });
+        return;
+      }
+
+      res.json({
+        ok: true,
+        reachable: true,
+        normalizedUrl: probe.url || parsed.toString(),
+        isValidApkZip: true,
+        isHtmlPage: false,
+        contentType,
+        contentLength: totalBytes,
+      });
+    } catch (err) {
+      res.json({
+        ok: true,
+        reachable: false,
+        normalizedUrl: parsed.toString(),
+        warning: `Could not reach download URL from local server (${err instanceof Error ? err.message : 'timeout'}). Double-check the URL in a browser before distributing.`,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
   });
 
   app.get('/api/schema/postgres', (_req, res) => {
@@ -1011,7 +1463,7 @@ async function startServer() {
   });
 
   app.get('/api/printers/discover', async (_req, res) => {
-    const osPrinters = await listSystemOsPrinters(true);
+    const osPrinters = await listSystemOsPrinters();
     const localBridgeActive = await probeTcpPort('127.0.0.1', 9100, 350);
 
     const subnets = new Set<string>();

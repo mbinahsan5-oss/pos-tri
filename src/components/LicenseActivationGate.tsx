@@ -9,6 +9,7 @@ import {
   Store,
 } from 'lucide-react';
 import { activateShopLicense, isShopLicenseValid } from '../services/licenseService';
+import { formatFirestoreUserError } from '../firebase';
 import type { ShopConfig, ShopLicenseState } from '../types/pos';
 import { playPosBeep } from '../services/soundService';
 
@@ -53,7 +54,7 @@ export const LicenseActivationGate: React.FC<LicenseActivationGateProps> = ({
     } catch (err) {
       playPosBeep('error');
       setErrorMsg(
-        err instanceof Error ? err.message : 'Unable to verify and activate this License Key.'
+        formatFirestoreUserError(err, 'Unable to verify and activate this License Key.')
       );
     } finally {
       setBusy(false);
@@ -61,7 +62,7 @@ export const LicenseActivationGate: React.FC<LicenseActivationGateProps> = ({
   };
 
   return (
-    <div className="min-h-screen w-full flex items-center justify-center p-5">
+    <div className="min-h-dvh w-full flex items-center justify-center p-4 sm:p-5">
       <div className="w-full max-w-lg glass-bubble-panel rounded-[30px] p-6 sm:p-8 shadow-2xl space-y-6">
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-center gap-3.5">

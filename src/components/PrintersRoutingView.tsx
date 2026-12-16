@@ -4,10 +4,12 @@ import {
   CheckCircle2,
   ChefHat,
   KeyRound,
+  Monitor,
   Plus,
   Printer,
   Radar,
   Receipt,
+  Smartphone,
   Trash2,
   Usb,
   Wifi,
@@ -17,7 +19,9 @@ import type {
   EscPosCompatMode,
   KotStation,
   PrinterSettings,
+  PrintStationConfig,
   ReceiptTextSize,
+  RemotePrintJob,
   SavedPrinterProfile,
   ShopConfig,
 } from '../types/pos';
@@ -36,6 +40,12 @@ interface PrintersRoutingViewProps {
   shop: ShopConfig;
   printers: PrinterSettings;
   categories: Category[];
+  printStation?: PrintStationConfig;
+  onSavePrintStation?: (next: PrintStationConfig) => void;
+  remotePrintJobs?: RemotePrintJob[];
+  /** True when this device is signed into a verified Google account (cloud relay available). */
+  relayCloudReady?: boolean;
+  relayCloudEmail?: string;
   onSavePrinters: (next: PrinterSettings) => void;
   onUpdateCategoryStation: (categoryId: string, station: KotStation) => void;
 }
@@ -51,6 +61,11 @@ export const PrintersRoutingView: React.FC<PrintersRoutingViewProps> = ({
   shop,
   printers,
   categories,
+  printStation,
+  onSavePrintStation,
+  remotePrintJobs = [],
+  relayCloudReady = false,
+  relayCloudEmail,
   onSavePrinters,
   onUpdateCategoryStation,
 }) => {
@@ -132,7 +147,7 @@ export const PrintersRoutingView: React.FC<PrintersRoutingViewProps> = ({
   };
 
   return (
-    <div className="flex-1 min-h-0 overflow-y-auto pos-scroll p-5 space-y-5">
+    <div className="flex-1 min-h-0 overflow-y-auto pos-scroll p-3 sm:p-5 space-y-4 sm:space-y-5">
       <div className="glass-bubble-panel rounded-[22px] p-4 flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-lg font-extrabold text-slate-900 dark:text-white">
@@ -801,6 +816,203 @@ export const PrintersRoutingView: React.FC<PrintersRoutingViewProps> = ({
           ))}
         </div>
       </section>
+
+      {/* Multi-Device Auto-Print Relay (Mobile -> Counter Tablet) */}
+      {printStation && onSavePrintStation && (
+        <section className="glass-bubble-panel rounded-[24px] p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200/70 dark:border-slate-800 pb-3">
+            <div className="flex items-center gap-2.5">
+              {printStation.role === 'counter_host' ? (
+                <Monitor className="h-5 w-5 text-blue-600 dark:text-blue-400" />
+              ) : (
+                <Smartphone className="h-5 w-5 text-emerald-600 dark:text-emerald-400" />
+              )}
+              <div>
+                <h2 className="text-base font-extrabold text-slate-900 dark:text-white">
+                  Multi-Device Auto-Print Relay (Mobile &rarr; Counter Tablet)
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Bills and KOTs created on phones auto-print on the Counter Tablet&apos;s connected thermal &amp; KOT printers
+                </p>
+              </div>
+            </div>
+            <span className="font-mono text-[11px] font-bold text-slate-500 dark:text-slate-400">
+              Device ID: {printStation.deviceId}
+            </span>
+          </div>
+
+          {/* Relay availability — makes it obvious that local printing never depends on Google */}
+          <div
+            className={`rounded-xl px-3.5 py-2.5 text-[11px] font-semibold leading-relaxed ${
+              relayCloudReady
+                ? 'border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-200'
+                : 'border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-200'
+            }`}
+          >
+            {relayCloudReady ? (
+              <>
+                ✅ Cloud relay active — signed in as{' '}
+                <strong>{relayCloudEmail || 'Google account'}</strong>. Bills &amp; KOTs from your
+                mobile devices auto-print on this station&apos;s printers.
+              </>
+            ) : (
+              <>
+                ☁️ Google cloud relay is off (this device is not signed in) — and nothing is
+                blocked: every bill, KOT &amp; report still prints locally from this device&apos;s
+                own printer. Sign in with Google on both devices to relay prints automatically.
+              </>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                This Device Name
+              </label>
+              <input
+                type="text"
+                value={printStation.deviceName}
+                onChange={(e) =>
+                  onSavePrintStation({
+                    ...printStation,
+                    deviceName: e.target.value,
+                  })
+                }
+                placeholder="e.g. Counter Tablet or Manager Phone"
+                className="w-full h-11 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 text-sm font-semibold text-slate-900 dark:text-white"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                Station Role
+              </label>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    playPosBeep('add');
+                    onSavePrintStation({
+                      ...printStation,
+                      role: 'counter_host',
+                    });
+                    setStatusIsError(false);
+                    setStatusMessage('This device is now Counter Tablet Print Host (receives & prints Mobile bills/KOTs automatically).');
+                  }}
+                  className={`h-11 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 ${
+                    printStation.role === 'counter_host' ? 'btn-3d-primary' : 'btn-3d-surface'
+                  }`}
+                >
+                  <Monitor className="h-4 w-4 shrink-0" />
+                  <span>Counter Tablet</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    playPosBeep('add');
+                    onSavePrintStation({
+                      ...printStation,
+                      role: 'mobile_client',
+                    });
+                    setStatusIsError(false);
+                    setStatusMessage('This device is now Mobile Terminal (bills & KOTs send automatically to Counter Tablet printer).');
+                  }}
+                  className={`h-11 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 ${
+                    printStation.role === 'mobile_client' ? 'btn-3d-emerald' : 'btn-3d-surface'
+                  }`}
+                >
+                  <Smartphone className="h-4 w-4 shrink-0" />
+                  <span>Mobile Terminal</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {printStation.role === 'counter_host' ? (
+            <div className="flex flex-wrap gap-5 pt-1">
+              <label className="flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={printStation.autoPrintRemoteBills !== false}
+                  onChange={(e) =>
+                    onSavePrintStation({
+                      ...printStation,
+                      autoPrintRemoteBills: e.target.checked,
+                    })
+                  }
+                  className="h-4 w-4 rounded"
+                />
+                <span>Auto-print Customer Bills &amp; Delivery Slips from Mobile devices</span>
+              </label>
+              <label className="flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={printStation.autoPrintRemoteKots !== false}
+                  onChange={(e) =>
+                    onSavePrintStation({
+                      ...printStation,
+                      autoPrintRemoteKots: e.target.checked,
+                    })
+                  }
+                  className="h-4 w-4 rounded"
+                />
+                <span>Auto-print Kitchen KOTs from Mobile devices</span>
+              </label>
+            </div>
+          ) : (
+            <label className="flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300 pt-1">
+              <input
+                type="checkbox"
+                checked={printStation.autoRoutePrintsToCounter !== false}
+                onChange={(e) =>
+                  onSavePrintStation({
+                    ...printStation,
+                    autoRoutePrintsToCounter: e.target.checked,
+                  })
+                }
+                className="h-4 w-4 rounded"
+              />
+              <span>Automatically send Mobile order bills &amp; KOTs to Counter Tablet&apos;s connected thermal printer</span>
+            </label>
+          )}
+
+          {remotePrintJobs.length > 0 && (
+            <div className="pt-2 border-t border-slate-200/70 dark:border-slate-800 space-y-2">
+              <div className="text-xs font-bold text-slate-700 dark:text-slate-300">
+                Recent Relayed Print Jobs ({remotePrintJobs.length})
+              </div>
+              <div className="max-h-44 overflow-y-auto pos-scroll divide-y divide-slate-100 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-xl bg-white/75 dark:bg-slate-900/60">
+                {remotePrintJobs.map((job) => (
+                  <div key={job.jobId} className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="min-w-0">
+                      <span className="font-mono font-bold text-slate-900 dark:text-white">
+                        {job.orderNumber || job.jobType}
+                      </span>
+                      <span className="text-slate-500 dark:text-slate-400">
+                        {' '}· {job.targetPrinter === 'kot' ? 'Kitchen KOT' : 'Counter Bill'} · From {job.sourceDeviceName}
+                      </span>
+                      {job.errorMessage && (
+                        <div className="text-[11px] text-rose-600 dark:text-rose-400">{job.errorMessage}</div>
+                      )}
+                    </div>
+                    <span
+                      className={`font-mono text-[11px] font-extrabold uppercase ${
+                        job.status === 'printed'
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : job.status === 'failed'
+                          ? 'text-rose-600 dark:text-rose-400'
+                          : 'text-amber-600 dark:text-amber-400'
+                      }`}
+                    >
+                      {job.status}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </section>
+      )}
 
       {showAddModal && (
         <QuickAddPrinterModal

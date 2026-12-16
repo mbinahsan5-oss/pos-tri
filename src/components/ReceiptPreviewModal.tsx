@@ -1,6 +1,14 @@
 import React, { useState } from 'react';
-import { Barcode, Check, Copy, ExternalLink, Globe, MessageCircle, Printer, QrCode, ReceiptText, X } from 'lucide-react';
-import type { KdsTicket, Order, PrinterSettings, ReceiptTextSize, ShopConfig } from '../types/pos';
+import { Barcode, Check, Copy, ExternalLink, Globe, MessageCircle, Printer, QrCode, ReceiptText, Send, X } from 'lucide-react';
+import type {
+  KdsTicket,
+  Order,
+  PrintStationConfig,
+  PrinterSettings,
+  ReceiptTextSize,
+  RemotePrintJobType,
+  ShopConfig,
+} from '../types/pos';
 import {
   computeItemLineTotals,
   computeItemUnitTotal,
@@ -25,6 +33,15 @@ interface ReceiptPreviewModalProps {
   shop: ShopConfig;
   printers: PrinterSettings;
   cashierName: string;
+  printStation?: PrintStationConfig;
+  /** True only when this device is signed into a verified Google cloud account — relay prints require it. */
+  canRelayPrints?: boolean;
+  onSendRemotePrint?: (params: {
+    jobType: RemotePrintJobType;
+    targetPrinter: 'customer' | 'kot';
+    order?: Order;
+    textPayload: string;
+  }) => Promise<{ ok: boolean; message: string }>;
   onClose: () => void;
 }
 
@@ -69,6 +86,9 @@ export const ReceiptPreviewModal: React.FC<ReceiptPreviewModalProps> = ({
   shop,
   printers,
   cashierName,
+  printStation,
+  canRelayPrints,
+  onSendRemotePrint,
   onClose,
 }) => {
   const [printStatus, setPrintStatus] = useState('');
@@ -142,8 +162,33 @@ export const ReceiptPreviewModal: React.FC<ReceiptPreviewModalProps> = ({
     ? `https://wa.me/${waPhoneDigits}?text=${encodeURIComponent(whatsAppText)}`
     : `https://wa.me/?text=${encodeURIComponent(whatsAppText)}`;
 
+  const shouldRelayToCounter = Boolean(
+    printStation?.role === 'mobile_client' &&
+      printStation.autoRoutePrintsToCounter !== false &&
+      onSendRemotePrint &&
+      canRelayPrints
+  );
+
+  const handleRelayCustomerToCounter = async () => {
+    if (!onSendRemotePrint) return;
+    playPosBeep('tap');
+    const res = await onSendRemotePrint({
+      jobType: 'customer_receipt',
+      targetPrinter: 'customer',
+      order,
+      textPayload: receiptText,
+    });
+    setPrintStatusOk(res.ok);
+    setPrintStatus(res.message);
+    if (!res.ok) playPosBeep('error');
+  };
+
   const handlePrintCustomer = async () => {
     playPosBeep('tap');
+    if (shouldRelayToCounter) {
+      await handleRelayCustomerToCounter();
+      return;
+    }
     const res = await dispatchThermalPrintJob(
       activeCustomerDevice,
       'customer_receipt',
@@ -174,6 +219,18 @@ export const ReceiptPreviewModal: React.FC<ReceiptPreviewModalProps> = ({
     if (tickets.length === 0) return;
     playPosBeep('tap');
     const combinedKot = tickets.map((t) => formatKitchenKotText(t, shop)).join('\n\n');
+    if (shouldRelayToCounter && onSendRemotePrint) {
+      const res = await onSendRemotePrint({
+        jobType: 'kitchen_kot',
+        targetPrinter: 'kot',
+        order,
+        textPayload: combinedKot,
+      });
+      setPrintStatusOk(res.ok);
+      setPrintStatus(res.message);
+      if (!res.ok) playPosBeep('error');
+      return;
+    }
     const res = await dispatchThermalPrintJob(effectiveKotPrinter, 'kitchen_kot', combinedKot);
     setPrintStatusOk(res.ok);
     setPrintStatus(res.message);
@@ -225,6 +282,8 @@ export const ReceiptPreviewModal: React.FC<ReceiptPreviewModalProps> = ({
             <h2 className="text-base font-extrabold text-slate-900 dark:text-white">
               {order.status === 'settled'
                 ? 'Bill & Kitchen Output'
+                : order.status === 'refunded'
+                ? 'Refunded Receipt Copy'
                 : order.status === 'voided'
                 ? 'Voided Receipt Copy'
                 : 'Proforma Pre-Bill Check'}{' '}
@@ -358,13 +417,24 @@ export const ReceiptPreviewModal: React.FC<ReceiptPreviewModalProps> = ({
                     {copiedReceipt ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <ReceiptText className="h-3.5 w-3.5" />}
                     <span>{copiedReceipt ? 'Copied' : 'Copy Text'}</span>
                   </button>
+                  {onSendRemotePrint && (
+                    <button
+                      type="button"
+                      onClick={() => void handleRelayCustomerToCounter()}
+                      title="Queue bill on Counter Tablet thermal printer"
+                      className="h-9 px-3 rounded-full btn-3d-emerald text-[11px] font-bold whitespace-nowrap"
+                    >
+                      <Send className="h-3.5 w-3.5" />
+                      <span>Counter Print</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={handlePrintCustomer}
-                    className="h-9 px-4 rounded-full btn-3d-primary text-xs font-bold"
+                    className="h-9 px-4 rounded-full btn-3d-primary text-xs font-bold whitespace-nowrap"
                   >
                     <Printer className="h-3.5 w-3.5" />
-                    <span>Print Bill</span>
+                    <span>{shouldRelayToCounter ? 'Print (Counter)' : 'Print Bill'}</span>
                   </button>
                 </div>
               </div>
@@ -391,7 +461,7 @@ export const ReceiptPreviewModal: React.FC<ReceiptPreviewModalProps> = ({
                     <img
                       src={shop.logoDataUrl}
                       alt={`${shop.name} logo`}
-                      className="max-h-14 max-w-[140px] mx-auto mb-1.5 object-contain contrast-125"
+                      className="max-h-14 max-w-[140px] mx-auto mb-1.5 object-contain grayscale contrast-200 brightness-90"
                     />
                   ) : (
                     <ShopEmblemFallbackSvg shopName={shop.name} />
@@ -429,10 +499,12 @@ export const ReceiptPreviewModal: React.FC<ReceiptPreviewModalProps> = ({
                 )}
               </div>
 
-              {/* Proforma / Voided Status Strip */}
+              {/* Proforma / Voided / Refunded Status Strip */}
               {order.status !== 'settled' && (
                 <div className="py-1 text-center border-b border-dashed border-slate-950 font-black tracking-widest text-[10px] uppercase text-slate-950">
-                  {order.status === 'voided'
+                  {order.status === 'refunded'
+                    ? '*** REFUNDED RECEIPT ***'
+                    : order.status === 'voided'
                     ? '*** VOIDED BILL COPY ***'
                     : '*** PROFORMA PRE-BILL (UNPAID) ***'}
                 </div>
@@ -460,13 +532,80 @@ export const ReceiptPreviewModal: React.FC<ReceiptPreviewModalProps> = ({
                     <span className="font-semibold text-slate-600">Cashier:</span> {cashierName}
                   </div>
                   <div className="text-right truncate">
-                    {order.customerName ? `Guest: ${order.customerName}` : 'Walk-in Guest'}
+                    {order.deliveryInfo?.customerName || order.customerName
+                      ? `Guest: ${order.deliveryInfo?.customerName || order.customerName}`
+                      : 'Walk-in Guest'}
                   </div>
                 </div>
-                {order.deliveryInfo?.address && (
-                  <div className="text-[9.5px] text-slate-800 border-t border-dotted border-slate-300 pt-1">
-                    <strong>Delivery:</strong> {order.deliveryInfo.address}
-                    {order.deliveryInfo.phone ? ` (${order.deliveryInfo.phone})` : ''}
+                {(order.deliveryInfo?.phone || order.customerPhone) && order.orderType !== 'delivery' && (
+                  <div className="text-[9.5px] text-slate-900">
+                    <strong>Customer Tel:</strong> {order.deliveryInfo?.phone || order.customerPhone}
+                  </div>
+                )}
+                {(order.orderType === 'delivery' || order.deliveryInfo) && (
+                  <div className="rounded border-[1.5px] border-slate-950 p-2 space-y-0.5 text-[9.5px] text-slate-900 bg-slate-50/80">
+                    <div className="font-black uppercase tracking-wider text-[9px] border-b border-dotted border-slate-400 pb-0.5 mb-1">
+                      Delivery Details
+                    </div>
+                    {(order.deliveryInfo?.customerName || order.customerName) && (
+                      <div>
+                        <strong>Customer:</strong> {order.deliveryInfo?.customerName || order.customerName}
+                      </div>
+                    )}
+                    {(order.deliveryInfo?.phone || order.customerPhone) && (
+                      <div>
+                        <strong>Phone:</strong>{' '}
+                        <span className="font-black">{order.deliveryInfo?.phone || order.customerPhone}</span>
+                      </div>
+                    )}
+                    {order.deliveryInfo?.address && (
+                      <div>
+                        <strong>Address:</strong> {order.deliveryInfo.address}
+                      </div>
+                    )}
+                    {order.deliveryInfo?.landmark && (
+                      <div>
+                        <strong>Landmark:</strong> {order.deliveryInfo.landmark}
+                      </div>
+                    )}
+                    {order.deliveryInfo?.zone && (
+                      <div>
+                        <strong>Zone / Area:</strong> {order.deliveryInfo.zone}
+                        {order.deliveryInfo.estimatedMinutes ? ` · ETA ~${order.deliveryInfo.estimatedMinutes}m` : ''}
+                      </div>
+                    )}
+                    {order.deliveryInfo?.deliveryPriority === 'scheduled' && order.deliveryInfo.scheduledTime && (
+                      <div>
+                        <strong>Scheduled Time:</strong> {order.deliveryInfo.scheduledTime}
+                      </div>
+                    )}
+                    {order.deliveryInfo?.deliveryInstructions && (
+                      <div>
+                        <strong>Drop Note:</strong> {order.deliveryInfo.deliveryInstructions}
+                      </div>
+                    )}
+                    {(order.deliveryInfo?.packagingFee || 0) > 0 && (
+                      <div>
+                        <strong>Packaging Fee:</strong> {formatMoney(order.deliveryInfo?.packagingFee || 0, shop.currency)}
+                      </div>
+                    )}
+                    {order.deliveryInfo?.riderName && (
+                      <div>
+                        <strong>Rider:</strong> {order.deliveryInfo.riderName}
+                        {order.deliveryInfo.riderPhone ? ` (${order.deliveryInfo.riderPhone})` : ''}
+                      </div>
+                    )}
+                    {order.deliveryInfo?.dispatchStatus && (
+                      <div>
+                        <strong>Dispatch:</strong>{' '}
+                        {order.deliveryInfo.dispatchStatus.replace(/_/g, ' ').toUpperCase()}
+                      </div>
+                    )}
+                    <div className="font-extrabold pt-0.5">
+                      {order.status === 'settled' && order.payments.length > 0
+                        ? 'Payment: PAID IN FULL'
+                        : `COD Collect Due: ${formatMoney(order.grandTotal, shop.currency)}`}
+                    </div>
                   </div>
                 )}
                 {order.orderNote && (
@@ -500,6 +639,11 @@ export const ReceiptPreviewModal: React.FC<ReceiptPreviewModalProps> = ({
                                 + {[item.variantName, ...item.modifiers.map((m) => m.name)]
                                   .filter(Boolean)
                                   .join(', ')}
+                              </div>
+                            )}
+                            {item.kitchenNote && (
+                              <div className="text-[9px] italic text-slate-600 leading-tight mt-0.5">
+                                Note: {item.kitchenNote}
                               </div>
                             )}
                             <div className="text-[9px] text-slate-500 mt-0.5">
@@ -539,6 +683,11 @@ export const ReceiptPreviewModal: React.FC<ReceiptPreviewModalProps> = ({
                                 + {[item.variantName, ...item.modifiers.map((m) => m.name)]
                                   .filter(Boolean)
                                   .join(', ')}
+                              </div>
+                            )}
+                            {item.kitchenNote && (
+                              <div className="text-[9px] italic text-slate-600 leading-tight mt-0.5">
+                                Note: {item.kitchenNote}
                               </div>
                             )}
                             {line.itemDiscountAmount > 0 && (
@@ -599,6 +748,15 @@ export const ReceiptPreviewModal: React.FC<ReceiptPreviewModalProps> = ({
                   </span>
                   <span>{formatMoney(order.taxTotal, shop.currency)}</span>
                 </div>
+                {order.roundOffAmount && Math.abs(order.roundOffAmount) > 0.0001 && (
+                  <div className="flex justify-between text-slate-800">
+                    <span>Round Off</span>
+                    <span>
+                      {order.roundOffAmount > 0 ? '+' : '-'}
+                      {formatMoney(Math.abs(order.roundOffAmount), shop.currency)}
+                    </span>
+                  </div>
+                )}
 
                 <div
                   className={`mt-1.5 py-2 border-y-2 border-slate-950 flex justify-between items-center font-black text-slate-950 ${
@@ -652,17 +810,29 @@ export const ReceiptPreviewModal: React.FC<ReceiptPreviewModalProps> = ({
                       />
                     </div>
                   )}
-                  {showQrOnSlip && activeQrPayload && (
+                  {showQrOnSlip && (shop.customBillQrImageDataUrl || activeQrPayload) && (
                     <div className="w-full pt-2 border-t border-dotted border-slate-300 flex flex-col items-center space-y-1">
                       <div className="p-1.5 border border-slate-300 bg-white">
-                        <ReceiptQrSvg value={activeQrPayload} size={102} className="border-0" />
+                        {shop.customBillQrImageDataUrl ? (
+                          <img
+                            src={shop.customBillQrImageDataUrl}
+                            alt={shop.customBillQrLabel?.trim() || 'Shop QR Code'}
+                            className="h-[102px] w-[102px] object-contain [image-rendering:pixelated]"
+                          />
+                        ) : (
+                          <ReceiptQrSvg value={activeQrPayload} size={102} className="border-0" />
+                        )}
                       </div>
                       <div className="text-[9.5px] font-extrabold uppercase tracking-wide text-slate-950">
-                        {activeQrHeading}
+                        {shop.customBillQrImageDataUrl || customQrRaw
+                          ? (shop.customBillQrLabel?.trim() || 'SCAN QR CODE').toUpperCase()
+                          : activeQrHeading}
                       </div>
-                      <div className="text-[8.5px] font-mono text-slate-700 break-all leading-tight px-1">
-                        {customQrRaw ? customQrRaw : websiteDisplay}
-                      </div>
+                      {(!shop.customBillQrImageDataUrl || customQrRaw) && (
+                        <div className="text-[8.5px] font-mono text-slate-700 break-all leading-tight px-1">
+                          {customQrRaw ? customQrRaw : websiteDisplay}
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
@@ -681,7 +851,6 @@ export const ReceiptPreviewModal: React.FC<ReceiptPreviewModalProps> = ({
                 <div className="pt-1 text-[9px] font-extrabold tracking-wide text-slate-950 uppercase">
                   Partner: {partnerDomain}
                 </div>
-                <div className="text-[8.5px] text-slate-600">Shop ID: {shop.shop_id}</div>
               </div>
             </div>
           </div>

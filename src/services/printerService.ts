@@ -16,6 +16,7 @@ import {
   roundMoney,
 } from '../core/posEngine';
 import { buildCode128SvgMarkup } from '../utils/barcode128';
+import { convertDataUrlToEscPosRasterBytes } from '../utils/thermalImage';
 import { buildShopWebsiteUrl, getShopWebsiteDisplayDomain } from './shopUrlService';
 import { playPosBeep } from './soundService';
 
@@ -76,7 +77,7 @@ export interface DiscoveredPrinterCandidate {
   label: string;
   printerName: string;
   connectionType: PrinterConnectionType;
-  source: 'electron' | 'os_spooler' | 'usb_pnp' | 'android_usb' | 'webusb' | 'webserial' | 'bluetooth' | 'lan_tcp' | 'bridge';
+  source: 'electron' | 'os_spooler' | 'android_usb' | 'webusb' | 'webserial' | 'bluetooth' | 'lan_tcp' | 'bridge';
   ipAddress?: string;
   port?: number;
   usbDeviceName?: string;
@@ -178,6 +179,7 @@ let activeUsbDevice: {
   productName?: string;
 } | null = null;
 let lastWebUsbError = '';
+let lastAndroidUsbError = '';
 let activeSerialPort: WebSerialPortLike | null = null;
 let activeBtCharacteristic: {
   writeValueWithoutResponse?: (data: BufferSource) => Promise<void>;
@@ -303,79 +305,29 @@ export async function buildLogoEscPosRasterBytes(
   maxWidthDots = 240,
   maxHeightDots = 110
 ): Promise<Uint8Array | null> {
-  if (!logoDataUrl || typeof window === 'undefined' || typeof document === 'undefined') {
-    return null;
+  return await convertDataUrlToEscPosRasterBytes(logoDataUrl, maxWidthDots, maxHeightDots, 'logo');
+}
+
+export async function buildCustomQrEscPosRasterBytes(
+  qrImageDataUrl?: string,
+  paperWidth: '80mm' | '58mm' = '80mm'
+): Promise<Uint8Array | null> {
+  const sizeDots = paperWidth === '58mm' ? 176 : 208;
+  return await convertDataUrlToEscPosRasterBytes(qrImageDataUrl, sizeDots, sizeDots, 'qr');
+}
+
+export function resolveSafeThermalColumns(
+  paperWidth: '80mm' | '58mm',
+  columnsOverride?: 32 | 42 | 48,
+  useFontB = false
+): number {
+  const nominalCols: 32 | 42 | 48 = columnsOverride || (paperWidth === '58mm' ? 32 : 42);
+  if (useFontB) {
+    return paperWidth === '58mm' || nominalCols <= 32 ? 38 : 48;
   }
-  try {
-    const img = await new Promise<HTMLImageElement | null>((resolve) => {
-      const el = new Image();
-      const timer = window.setTimeout(() => resolve(null), 1500);
-      el.onload = () => {
-        window.clearTimeout(timer);
-        resolve(el);
-      };
-      el.onerror = () => {
-        window.clearTimeout(timer);
-        resolve(null);
-      };
-      el.src = logoDataUrl;
-    });
-    if (!img || !img.naturalWidth || !img.naturalHeight) return null;
-
-    const scale = Math.min(maxWidthDots / img.naturalWidth, maxHeightDots / img.naturalHeight, 1);
-    const rawW = Math.max(8, Math.round(img.naturalWidth * scale));
-    const widthDots = Math.ceil(rawW / 8) * 8;
-    const heightDots = Math.max(8, Math.round(img.naturalHeight * scale));
-
-    const canvas = document.createElement('canvas');
-    canvas.width = widthDots;
-    canvas.height = heightDots;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return null;
-
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, widthDots, heightDots);
-    const drawW = Math.round(img.naturalWidth * scale);
-    const offsetX = Math.floor((widthDots - drawW) / 2);
-    ctx.drawImage(img, offsetX, 0, drawW, heightDots);
-
-    const imgData = ctx.getImageData(0, 0, widthDots, heightDots).data;
-    const bytesPerRow = widthDots / 8;
-    const raster = new Uint8Array(bytesPerRow * heightDots);
-
-    for (let y = 0; y < heightDots; y++) {
-      for (let xByte = 0; xByte < bytesPerRow; xByte++) {
-        let byteVal = 0;
-        for (let bit = 0; bit < 8; bit++) {
-          const x = xByte * 8 + bit;
-          const idx = (y * widthDots + x) * 4;
-          const r = imgData[idx];
-          const g = imgData[idx + 1];
-          const b = imgData[idx + 2];
-          const a = imgData[idx + 3];
-          const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-          if (a > 90 && lum < 175) {
-            byteVal |= 1 << (7 - bit);
-          }
-        }
-        raster[y * bytesPerRow + xByte] = byteVal;
-      }
-    }
-
-    const xL = bytesPerRow & 0xff;
-    const xH = (bytesPerRow >> 8) & 0xff;
-    const yL = heightDots & 0xff;
-    const yH = (heightDots >> 8) & 0xff;
-    // ESC a 1 (center) + GS v 0 0 xL xH yL yH + raster + LF
-    const out = new Uint8Array(3 + 8 + raster.length + 1);
-    out.set([0x1b, 0x61, 0x01], 0);
-    out.set([0x1d, 0x76, 0x30, 0x00, xL, xH, yL, yH], 3);
-    out.set(raster, 11);
-    out[out.length - 1] = 0x0a;
-    return out;
-  } catch {
-    return null;
-  }
+  if (nominalCols <= 32) return 30;
+  if (nominalCols === 42) return 38;
+  return 46;
 }
 
 export function buildStructuredCustomerReceiptEscPosBytes(
@@ -384,23 +336,13 @@ export function buildStructuredCustomerReceiptEscPosBytes(
   columnsOverride?: 32 | 42 | 48,
   textSizeOverride?: ReceiptTextSize,
   useFontBOverride?: boolean,
-  compatMode: EscPosCompatMode = 'standard'
+  compatMode: EscPosCompatMode = 'standard',
+  customQrRasterBytes?: Uint8Array | null
 ): Uint8Array {
   const { order, shop, cashierName } = data;
   const textSize: ReceiptTextSize = textSizeOverride ?? data.textSize ?? 'standard';
   const useFontB = Boolean(useFontBOverride ?? data.useFontB ?? (textSize === 'compact'));
-  const nominalCols: 32 | 42 | 48 = columnsOverride || (paperWidth === '58mm' ? 32 : 42);
-  // Font B (ESC M 1) is narrower and fits more columns per line cleanly;
-  // Font A keeps a 2-4 col safety buffer so printers like BIXOLON SRP-352plusIII never hardware-wrap.
-  const safeCols = useFontB
-    ? paperWidth === '58mm' || nominalCols <= 32
-      ? 38
-      : 48
-    : nominalCols <= 32
-    ? 30
-    : nominalCols === 42
-    ? 38
-    : 46;
+  const safeCols = resolveSafeThermalColumns(paperWidth, columnsOverride, useFontB);
   const divider = '-'.repeat(safeCols);
   const dblDivider = '='.repeat(safeCols);
   const encoder = new TextEncoder();
@@ -417,37 +359,28 @@ export function buildStructuredCustomerReceiptEscPosBytes(
     pushText(txt);
     pushBytes(0x0a);
   };
-  const setAlign = (mode: 0 | 1 | 2) => pushBytes(0x1b, 0x61, mode); // ESC a n
+  const setAlign = (mode: 1 | 2) => pushBytes(0x1b, 0x61, mode); // ESC a n (full-bleed centered block, never ESC a 0)
   const setBold = (on: boolean) => pushBytes(0x1b, 0x45, on ? 1 : 0); // ESC E n
   const setSize = (wMul: 0 | 1, hMul: 0 | 1) => pushBytes(0x1d, 0x21, (wMul << 4) | hMul); // GS ! n
   const setFont = (font: 'A' | 'B') => pushBytes(0x1b, 0x4d, font === 'B' ? 0x01 : 0x00); // ESC M n
 
-  const pushLr = (left: string, right: string) => {
-    const cleanL = toAsciiThermal(left).trim();
-    const cleanR = toAsciiThermal(right).trim();
-    if (!cleanR) {
-      for (const line of wrapText(cleanL, safeCols)) pushLine(line);
-      return;
-    }
-    if (cleanL.length + 1 + cleanR.length <= safeCols) {
-      const gap = safeCols - cleanL.length - cleanR.length;
-      pushLine(`${cleanL}${' '.repeat(gap)}${cleanR}`);
-      return;
-    }
-    // Split neatly on 2 clean lines instead of truncating or colliding mid-number
-    setAlign(0);
-    for (const line of wrapText(cleanL, safeCols)) pushLine(line);
-    setAlign(2);
-    pushLine(cleanR.slice(0, safeCols));
-    setAlign(0);
-  };
   const padRight = (txt: string, len: number) => {
     const clean = toAsciiThermal(txt);
     return clean.length >= len ? clean.slice(0, len) : clean + ' '.repeat(len - clean.length);
   };
-  const padLeft = (txt: string, len: number) => {
+  const padLeftNumber = (txt: string, len: number) => {
     const clean = toAsciiThermal(txt);
-    return clean.length >= len ? clean.slice(0, len) : ' '.repeat(len - clean.length) + clean;
+    return clean.length >= len ? clean : ' '.repeat(len - clean.length) + clean;
+  };
+  const shortenWordBoundary = (txt: string, maxLen: number): string => {
+    if (maxLen <= 0) return '';
+    if (txt.length <= maxLen) return txt;
+    const candidate = txt.slice(0, maxLen);
+    const lastSpace = candidate.lastIndexOf(' ');
+    if (lastSpace > 0) {
+      return candidate.slice(0, lastSpace).trimEnd();
+    }
+    return candidate.trimEnd();
   };
   const wrapText = (txt: string, width: number): string[] => {
     const clean = toAsciiThermal(txt).trim();
@@ -470,14 +403,40 @@ export function buildStructuredCustomerReceiptEscPosBytes(
     return lines;
   };
 
+  // Full-bleed row under ESC a 1: label starts at col 1, value ends at col safeCols; value is NEVER truncated.
+  const pushRow = (left: string, right: string) => {
+    const cleanL = toAsciiThermal(left).trim();
+    const cleanR = toAsciiThermal(right).trim();
+    if (!cleanR) {
+      for (const line of wrapText(cleanL, safeCols)) {
+        pushLine(padRight(line, safeCols));
+      }
+      return;
+    }
+    if (cleanR.length > safeCols - 2) {
+      pushLine(cleanR);
+      return;
+    }
+    const maxLabel = safeCols - cleanR.length - 1;
+    const label = shortenWordBoundary(cleanL, maxLabel);
+    const gap = Math.max(1, safeCols - label.length - cleanR.length);
+    pushLine(`${label}${' '.repeat(gap)}${cleanR}`);
+  };
+  const pushBand = () => {
+    setAlign(1);
+    pushLine(dblDivider);
+  };
+
   const websiteDisplay = data.websiteDisplay || getShopWebsiteDisplayDomain(shop);
   const websiteQrUrl =
     data.websiteQrUrl || buildShopWebsiteUrl(shop, { orderNumber: order.orderNumber });
   const customQrRaw = (shop.customBillQrValue || '').trim();
+  const hasCustomQrImage = Boolean(customQrRasterBytes?.length || shop.customBillQrImageDataUrl);
   const activeQrPayload = customQrRaw || websiteQrUrl;
-  const activeQrHeading = customQrRaw
-    ? (shop.customBillQrLabel?.trim() || 'SCAN QR CODE').toUpperCase()
-    : 'SCAN QR TO VISIT OUR WEBSITE';
+  const activeQrHeading =
+    customQrRaw || hasCustomQrImage
+      ? (shop.customBillQrLabel?.trim() || 'SCAN QR CODE').toUpperCase()
+      : 'SCAN QR TO VISIT OUR WEBSITE';
   const partnerDomain = (shop.billPartnerDomain || 'trivoxsolutions.online').trim();
   const orderTime = new Date(order.settledAt || order.createdAt).toLocaleString([], {
     month: 'short',
@@ -527,69 +486,119 @@ export function buildStructuredCustomerReceiptEscPosBytes(
     for (const hLine of wrapText(shop.receiptHeader, safeCols - 2)) pushLine(hLine);
   }
 
-  pushLine(dblDivider);
+  pushBand();
   setBold(true);
   setSize(0, 1);
   pushLine(`TOKEN #${String(order.tokenNumber).padStart(3, '0')}`);
   setSize(0, 0);
   setBold(false);
+  if (order.status === 'refunded') {
+    setBold(true);
+    pushLine('*** REFUNDED RECEIPT ***');
+    setBold(false);
+  } else if (order.status === 'voided') {
+    setBold(true);
+    pushLine('*** VOIDED RECEIPT ***');
+    setBold(false);
+  }
 
-  // Metadata rows (left-right safe width, never overflows or truncates order numbers)
-  setAlign(0);
-  pushLr(`INV: ${order.orderNumber}`, orderTime);
-  pushLr(
+  // Metadata rows (full-width under ESC a 1 — ink spans both margins, numbers never truncated)
+  pushRow(`INV: ${order.orderNumber}`, orderTime);
+  pushRow(
     `TYPE: ${order.orderType.replace('_', ' ').toUpperCase()}`,
     order.tableName
       ? `TBL: ${order.tableName}${order.guestCount ? ` (${order.guestCount}p)` : ''}`
       : 'COUNTER'
   );
-  pushLr(
+  const custDisplay = order.deliveryInfo?.customerName || order.customerName || '';
+  const custPhone = (order.deliveryInfo?.phone || order.customerPhone || '').trim();
+  pushRow(
     `CASHIER: ${cashierName}`,
-    order.customerName ? `GUEST: ${order.customerName}` : ''
+    custDisplay ? `GUEST: ${custDisplay}` : ''
   );
-  if (order.deliveryInfo?.address) {
-    for (const dLine of wrapText(`DELIVERY: ${order.deliveryInfo.address}`, safeCols)) {
-      pushLine(dLine);
+  if (custPhone && order.orderType !== 'delivery') {
+    for (const pLine of wrapText(`CUST TEL: ${custPhone}`, safeCols)) {
+      pushLine(padRight(pLine, safeCols));
     }
+  }
+  if (order.orderType === 'delivery' || order.deliveryInfo) {
+    pushLine(divider);
+    setBold(true);
+    pushLine('DELIVERY DETAILS');
+    setBold(false);
+    if (custDisplay) {
+      for (const cLine of wrapText(`Customer: ${custDisplay}`, safeCols)) {
+        pushLine(padRight(cLine, safeCols));
+      }
+    }
+    if (custPhone) {
+      setBold(true);
+      for (const pLine of wrapText(`Cust Tel: ${custPhone}`, safeCols)) {
+        pushLine(padRight(pLine, safeCols));
+      }
+      setBold(false);
+    }
+    if (order.deliveryInfo?.address) {
+      for (const dLine of wrapText(`Address: ${order.deliveryInfo.address}`, safeCols)) {
+        pushLine(padRight(dLine, safeCols));
+      }
+    }
+    if (order.deliveryInfo?.zone) {
+      for (const zLine of wrapText(`Zone: ${order.deliveryInfo.zone}`, safeCols)) {
+        pushLine(padRight(zLine, safeCols));
+      }
+    }
+    if (order.deliveryInfo?.riderName) {
+      for (const rLine of wrapText(`Rider: ${order.deliveryInfo.riderName}`, safeCols)) {
+        pushLine(padRight(rLine, safeCols));
+      }
+    }
+    if (order.deliveryInfo?.riderPhone) {
+      for (const rpLine of wrapText(`Rider Tel: ${order.deliveryInfo.riderPhone}`, safeCols)) {
+        pushLine(padRight(rpLine, safeCols));
+      }
+    }
+    if (order.deliveryInfo?.dispatchStatus) {
+      pushLine(
+        padRight(
+          `Status: ${order.deliveryInfo.dispatchStatus.replace(/_/g, ' ').toUpperCase()}`,
+          safeCols
+        )
+      );
+    }
+    const isPaidDelivery = order.status === 'settled' && order.payments.length > 0;
+    pushLine(
+      padRight(
+        isPaidDelivery
+          ? 'Payment: PAID IN FULL'
+          : `COD Collect: ${formatMoney(order.grandTotal, shop.currency)}`,
+        safeCols
+      )
+    );
   }
   if (order.orderNote) {
     for (const nLine of wrapText(`NOTE: ${order.orderNote}`, safeCols)) {
-      pushLine(nLine);
+      pushLine(padRight(nLine, safeCols));
     }
   }
 
-  // Exact-fit item table scaled to safeCols (30, 38, 46, or 48 cols — zero line-wrap guaranteed)
+  // Exact full-width item table scaled to safeCols (30, 38, 46, or 48 cols)
   pushLine(divider);
   setBold(true);
-  let nameColWidth = 14;
-  let qtyWidth = 3;
-  let rateWidth = 0;
-  let amtWidth = 11;
+  const hasRateCol = safeCols > 32;
+  const qtyWidth = safeCols >= 46 ? 4 : 3;
+  const rateWidth = hasRateCol ? (safeCols >= 46 ? 8 : 7) : 0;
+  const amtWidth = hasRateCol ? (safeCols >= 46 ? 10 : 9) : 10;
+  const spacesWidth = hasRateCol ? 3 : 2;
+  const nameBudget = Math.max(10, safeCols - qtyWidth - rateWidth - amtWidth - spacesWidth);
+  const nameWidth = nameBudget;
+  const tableWidth = safeCols;
 
-  if (safeCols <= 32) {
-    // 14 + 1 + 3 + 1 + 11 = 30 cols
-    nameColWidth = 14;
-    qtyWidth = 3;
-    rateWidth = 0;
-    amtWidth = 11;
-    pushLine(`${padRight('ITEM', nameColWidth)} ${padLeft('QTY', qtyWidth)} ${padLeft('AMOUNT', amtWidth)}`);
-  } else if (safeCols <= 40) {
-    // 16 + 1 + 3 + 1 + 7 + 1 + 9 = 38 cols (safe margin on 42-col BIXOLON SRP-352plusIII)
-    nameColWidth = 16;
-    qtyWidth = 3;
-    rateWidth = 7;
-    amtWidth = 9;
-    pushLine(
-      `${padRight('ITEM', nameColWidth)} ${padLeft('QTY', qtyWidth)} ${padLeft('RATE', rateWidth)} ${padLeft('AMOUNT', amtWidth)}`
-    );
+  if (!hasRateCol) {
+    pushLine(`${padRight('ITEM', nameWidth)} ${padLeftNumber('QTY', qtyWidth)} ${padLeftNumber('AMOUNT', amtWidth)}`);
   } else {
-    // 22 + 1 + 4 + 1 + 8 + 1 + 10 = 47 <= 48 (or 20+1+4+1+8+1+10=45 <= 46)
-    nameColWidth = safeCols >= 48 ? 22 : 20;
-    qtyWidth = 4;
-    rateWidth = 8;
-    amtWidth = 10;
     pushLine(
-      `${padRight('ITEM', nameColWidth)} ${padLeft('QTY', qtyWidth)} ${padLeft('RATE', rateWidth)} ${padLeft('AMOUNT', amtWidth)}`
+      `${padRight('ITEM', nameWidth)} ${padLeftNumber('QTY', qtyWidth)} ${padLeftNumber('RATE', rateWidth)} ${padLeftNumber('AMOUNT', amtWidth)}`
     );
   }
   setBold(false);
@@ -599,74 +608,93 @@ export function buildStructuredCustomerReceiptEscPosBytes(
     const unitRate = roundMoney(computeItemUnitTotal(item));
     const totals = computeItemLineTotals(item);
     const fullName = `${item.name}${item.variantName ? ` (${item.variantName})` : ''}`;
-    const wrappedName = wrapText(fullName, nameColWidth);
-    const firstChunk = wrappedName[0] || item.name.slice(0, nameColWidth);
     const qtyStr = String(item.quantity);
     const rateStr = unitRate.toLocaleString('en-US');
     const amtStr = roundMoney(totals.netLine).toLocaleString('en-US');
 
-    if (rateWidth === 0) {
+    // Never truncate amounts or quantities; adjust name chunk width if a huge number needs extra cols
+    const numericOverflow = hasRateCol
+      ? Math.max(0, qtyStr.length - qtyWidth) +
+        Math.max(0, rateStr.length - rateWidth) +
+        Math.max(0, amtStr.length - amtWidth)
+      : Math.max(0, qtyStr.length - qtyWidth) + Math.max(0, amtStr.length - amtWidth);
+    const rowNameWidth = Math.max(6, nameWidth - numericOverflow);
+
+    const wrappedName = wrapText(fullName, rowNameWidth);
+    const firstChunk = wrappedName[0] || item.name.slice(0, rowNameWidth);
+
+    if (!hasRateCol) {
       pushLine(
-        `${padRight(firstChunk, nameColWidth)} ${padLeft(qtyStr, qtyWidth)} ${padLeft(amtStr, amtWidth)}`
+        `${padRight(firstChunk, rowNameWidth)} ${padLeftNumber(qtyStr, qtyWidth)} ${padLeftNumber(amtStr, amtWidth)}`
       );
     } else {
       pushLine(
-        `${padRight(firstChunk, nameColWidth)} ${padLeft(qtyStr, qtyWidth)} ${padLeft(rateStr, rateWidth)} ${padLeft(amtStr, amtWidth)}`
+        `${padRight(firstChunk, rowNameWidth)} ${padLeftNumber(qtyStr, qtyWidth)} ${padLeftNumber(rateStr, rateWidth)} ${padLeftNumber(amtStr, amtWidth)}`
       );
     }
 
     for (let i = 1; i < wrappedName.length; i++) {
-      pushLine(`  ${wrappedName[i]}`);
+      pushLine(padRight(`  ${wrappedName[i]}`, tableWidth));
     }
-    if (rateWidth === 0 && unitRate > 0) {
-      pushLine(`  @ ${rateStr} each`);
+    if (!hasRateCol && unitRate > 0) {
+      pushLine(padRight(`  @ ${rateStr} each`, tableWidth));
     }
     if (item.modifiers.length > 0) {
-      for (const modLine of wrapText(`+ ${item.modifiers.map((m) => m.name).join(', ')}`, safeCols - 2)) {
-        pushLine(`  ${modLine}`);
+      for (const modLine of wrapText(`+ ${item.modifiers.map((m) => m.name).join(', ')}`, tableWidth - 2)) {
+        pushLine(padRight(`  ${modLine}`, tableWidth));
+      }
+    }
+    if (item.kitchenNote) {
+      for (const noteLine of wrapText(`Note: ${item.kitchenNote}`, tableWidth - 2)) {
+        pushLine(padRight(`  ${noteLine}`, tableWidth));
       }
     }
     if (totals.itemDiscountAmount > 0) {
-      pushLine(`  (Item Disc -${formatMoney(totals.itemDiscountAmount, shop.currency)})`);
+      pushLine(padRight(`  (Item Disc -${formatMoney(totals.itemDiscountAmount, shop.currency)})`, tableWidth));
     }
   }
 
-  // Summary breakdown
+  // Summary breakdown (full-width rows under ESC a 1)
   pushLine(divider);
-  pushLr('Subtotal', formatMoney(order.subtotal, shop.currency));
+  pushRow('Subtotal', formatMoney(order.subtotal, shop.currency));
   if (order.discountTotal > 0) {
-    pushLr('Discount', `-${formatMoney(order.discountTotal, shop.currency)}`);
+    pushRow('Discount', `-${formatMoney(order.discountTotal, shop.currency)}`);
   }
   if ((order.serviceChargeAmount || 0) > 0) {
-    pushLr('Service Charge', formatMoney(order.serviceChargeAmount || 0, shop.currency));
+    pushRow('Service Charge', formatMoney(order.serviceChargeAmount || 0, shop.currency));
   }
   if ((order.deliveryFeeAmount || 0) > 0) {
-    pushLr('Delivery Fee', formatMoney(order.deliveryFeeAmount || 0, shop.currency));
+    pushRow('Delivery Fee', formatMoney(order.deliveryFeeAmount || 0, shop.currency));
   }
   if ((order.tipAmount || 0) > 0) {
-    pushLr('Staff Tip', formatMoney(order.tipAmount || 0, shop.currency));
+    pushRow('Staff Tip', formatMoney(order.tipAmount || 0, shop.currency));
   }
-  pushLr(`Tax (${shop.taxRate}% ${shop.taxMode})`, formatMoney(order.taxTotal, shop.currency));
+  pushRow(`Tax (${shop.taxRate}% ${shop.taxMode})`, formatMoney(order.taxTotal, shop.currency));
+  if (order.roundOffAmount && Math.abs(order.roundOffAmount) > 0.0001) {
+    const delta = order.roundOffAmount;
+    const signedRoundOff = `${delta > 0 ? '+' : '-'}${formatMoney(Math.abs(delta), shop.currency)}`;
+    pushRow('Round Off', signedRoundOff);
+  }
 
   // Grand Total highlight (Double-height bold across exact safeCols, single-width so amount never wraps!)
-  pushLine(dblDivider);
+  pushBand();
   setBold(true);
   setSize(0, 1);
-  pushLr('GRAND TOTAL', formatMoney(order.grandTotal, shop.currency));
+  pushRow('GRAND TOTAL', formatMoney(order.grandTotal, shop.currency));
   setSize(0, 0);
   setBold(false);
-  pushLine(dblDivider);
+  pushBand();
 
   for (const p of order.payments) {
-    pushLr(`Paid (${p.method.toUpperCase()})`, formatMoney(p.amount, shop.currency));
+    pushRow(`Paid (${p.method.toUpperCase()})`, formatMoney(p.amount, shop.currency));
   }
   if (order.changeDue > 0) {
     setBold(true);
-    pushLr('Change Returned', formatMoney(order.changeDue, shop.currency));
+    pushRow('Change Returned', formatMoney(order.changeDue, shop.currency));
     setBold(false);
   }
   if (order.loyaltyPointsEarned > 0 || order.loyaltyPointsRedeemed > 0) {
-    pushLr(
+    pushRow(
       'Loyalty Points',
       `+${order.loyaltyPointsEarned}${order.loyaltyPointsRedeemed > 0 ? ` / -${order.loyaltyPointsRedeemed}` : ''}`
     );
@@ -703,9 +731,12 @@ export function buildStructuredCustomerReceiptEscPosBytes(
     }
   }
 
-  // QR Code: Raster GS v 0 on DTP-220 legacy_safe (avoids firmware GS ( k hangs), or native GS ( k Model 2
-  if (data.showQr !== false && activeQrPayload) {
-    if (compatMode === 'legacy_safe') {
+  // QR Code: Uploaded shop custom QR raster image takes priority; else raster GS v 0 on DTP-220 or native GS ( k Model 2
+  if (data.showQr !== false && (customQrRasterBytes?.length || activeQrPayload)) {
+    if (customQrRasterBytes?.length) {
+      for (const b of customQrRasterBytes) chunks.push(b);
+      setAlign(1);
+    } else if (compatMode === 'legacy_safe') {
       const qrRaster = buildQrRasterEscPosBytes(
         activeQrPayload,
         paperWidth === '58mm' ? 3 : 4
@@ -741,7 +772,7 @@ export function buildStructuredCustomerReceiptEscPosBytes(
       pushLine(hLine);
     }
     setBold(false);
-    if (!customQrRaw && websiteDisplay) {
+    if (!hasCustomQrImage && !customQrRaw && websiteDisplay) {
       pushLine(websiteDisplay.slice(0, safeCols));
     } else if (customQrRaw && customQrRaw.length <= safeCols - 2) {
       pushLine(customQrRaw);
@@ -759,7 +790,6 @@ export function buildStructuredCustomerReceiptEscPosBytes(
   setBold(true);
   pushLine(`Partner: ${partnerDomain}`.slice(0, safeCols));
   setBold(false);
-  pushLine(`Shop ID: ${shop.shop_id}`.slice(0, safeCols));
 
   // Feed and Auto-Cut
   if (compatMode === 'legacy_safe') {
@@ -879,10 +909,12 @@ async function buildRichThermalReceiptHtml(
   const websiteQrUrl =
     data.websiteQrUrl || buildShopWebsiteUrl(shop, { orderNumber: order.orderNumber });
   const customQrRaw = (shop.customBillQrValue || '').trim();
+  const customQrImage = (shop.customBillQrImageDataUrl || '').trim();
   const activeQrPayload = customQrRaw || websiteQrUrl;
-  const activeQrHeading = customQrRaw
-    ? (shop.customBillQrLabel?.trim() || 'SCAN QR CODE').toUpperCase()
-    : 'SCAN QR TO VISIT OUR WEBSITE';
+  const activeQrHeading =
+    customQrRaw || customQrImage
+      ? (shop.customBillQrLabel?.trim() || 'SCAN QR CODE').toUpperCase()
+      : 'SCAN QR TO VISIT OUR WEBSITE';
   const partnerDomain = (shop.billPartnerDomain || 'trivoxsolutions.online').trim();
   const orderTime = new Date(order.settledAt || order.createdAt).toLocaleString([], {
     month: 'short',
@@ -893,7 +925,7 @@ async function buildRichThermalReceiptHtml(
   });
 
   let qrSvg = '';
-  if (data.showQr !== false && activeQrPayload) {
+  if (data.showQr !== false && !customQrImage && activeQrPayload) {
     try {
       qrSvg = await QRCode.toString(activeQrPayload, {
         type: 'svg',
@@ -944,7 +976,7 @@ async function buildRichThermalReceiptHtml(
   return `
     <div style="font-family:'JetBrains Mono',ui-monospace,monospace;color:#000000;background:#ffffff;font-size:${sz.body};line-height:1.38;width:100%;font-variant-numeric:tabular-nums;">
       <div style="text-align:center;border-top:2px solid #000;border-bottom:1.5px solid #000;padding:8px 2px;">
-        ${shop.showLogoOnReceipt !== false && shop.logoDataUrl ? `<img src="${shop.logoDataUrl}" alt="${escapeHtml(shop.name)}" style="max-height:46px;max-width:126px;margin:0 auto 5px;object-fit:contain;" />` : ''}
+        ${shop.showLogoOnReceipt !== false && shop.logoDataUrl ? `<img src="${shop.logoDataUrl}" alt="${escapeHtml(shop.name)}" style="max-height:50px;max-width:136px;margin:0 auto 5px;object-fit:contain;filter:grayscale(100%) contrast(280%) brightness(85%);" />` : ''}
         <div style="font-size:${sz.title};font-weight:900;letter-spacing:0.2px;line-height:1.2;word-break:normal;overflow-wrap:break-word;">${escapeHtml(shop.name.toUpperCase())}</div>
         ${shop.tagline ? `<div style="font-size:${sz.meta};font-weight:600;margin-top:2px;">${escapeHtml(shop.tagline)}</div>` : ''}
         <div style="font-size:${sz.meta};margin-top:2px;">${escapeHtml(shop.branch)} · ${escapeHtml(shop.city)}</div>
@@ -966,9 +998,21 @@ async function buildRichThermalReceiptHtml(
         </div>
         <div style="display:flex;justify-content:space-between;gap:6px;margin-top:1px;">
           <span><strong>Cashier:</strong> ${escapeHtml(cashierName)}</span>
-          <span>${order.customerName ? `<strong>Guest:</strong> ${escapeHtml(order.customerName)}` : 'Walk-in'}</span>
+          <span>${(order.deliveryInfo?.customerName || order.customerName) ? `<strong>Guest:</strong> ${escapeHtml(order.deliveryInfo?.customerName || order.customerName || '')}` : 'Walk-in'}</span>
         </div>
-        ${order.deliveryInfo?.address ? `<div style="margin-top:3px;padding-top:3px;border-top:1px dotted #94a3b8;"><strong>Delivery:</strong> ${escapeHtml(order.deliveryInfo.address)}${order.deliveryInfo.phone ? ` (${escapeHtml(order.deliveryInfo.phone)})` : ''}</div>` : ''}
+        ${(order.deliveryInfo?.phone || order.customerPhone) && order.orderType !== 'delivery' ? `<div style="margin-top:2px;"><strong>Customer Tel:</strong> ${escapeHtml(order.deliveryInfo?.phone || order.customerPhone || '')}</div>` : ''}
+        ${(order.orderType === 'delivery' || order.deliveryInfo) ? `
+          <div style="margin-top:5px;padding:5px 6px;border:1.5px solid #000;border-radius:3px;font-size:${sz.meta};line-height:1.4;">
+            <div style="font-weight:900;text-transform:uppercase;letter-spacing:0.4px;border-bottom:1px dotted #475569;padding-bottom:2px;margin-bottom:3px;">Delivery Details</div>
+            ${(order.deliveryInfo?.customerName || order.customerName) ? `<div><strong>Customer:</strong> ${escapeHtml(order.deliveryInfo?.customerName || order.customerName || '')}</div>` : ''}
+            ${(order.deliveryInfo?.phone || order.customerPhone) ? `<div><strong>Phone:</strong> <span style="font-weight:900;">${escapeHtml(order.deliveryInfo?.phone || order.customerPhone || '')}</span></div>` : ''}
+            ${order.deliveryInfo?.address ? `<div><strong>Address:</strong> ${escapeHtml(order.deliveryInfo.address)}</div>` : ''}
+            ${order.deliveryInfo?.zone ? `<div><strong>Zone / Area:</strong> ${escapeHtml(order.deliveryInfo.zone)}</div>` : ''}
+            ${order.deliveryInfo?.riderName ? `<div><strong>Rider:</strong> ${escapeHtml(order.deliveryInfo.riderName)}${order.deliveryInfo.riderPhone ? ` (${escapeHtml(order.deliveryInfo.riderPhone)})` : ''}</div>` : ''}
+            ${order.deliveryInfo?.dispatchStatus ? `<div><strong>Dispatch:</strong> ${escapeHtml(order.deliveryInfo.dispatchStatus.replace(/_/g, ' ').toUpperCase())}</div>` : ''}
+            <div style="font-weight:800;margin-top:2px;">${order.status === 'settled' && order.payments.length > 0 ? 'Payment: PAID IN FULL' : `COD Collect Due: ${escapeHtml(formatMoney(order.grandTotal, shop.currency))}`}</div>
+          </div>
+        ` : ''}
         ${order.orderNote ? `<div style="margin-top:3px;padding-top:3px;border-top:1px dotted #94a3b8;font-weight:700;">Note: ${escapeHtml(order.orderNote)}</div>` : ''}
       </div>
 
@@ -996,6 +1040,7 @@ async function buildRichThermalReceiptHtml(
         ${(order.deliveryFeeAmount || 0) > 0 ? `<div style="display:flex;justify-content:space-between;margin-bottom:2px;"><span>Delivery Fee</span><span>${escapeHtml(formatMoney(order.deliveryFeeAmount || 0, shop.currency))}</span></div>` : ''}
         ${(order.tipAmount || 0) > 0 ? `<div style="display:flex;justify-content:space-between;margin-bottom:2px;"><span>Staff Tip</span><span>${escapeHtml(formatMoney(order.tipAmount || 0, shop.currency))}</span></div>` : ''}
         <div style="display:flex;justify-content:space-between;"><span>Tax (${shop.taxRate}% ${escapeHtml(shop.taxMode)})</span><span>${escapeHtml(formatMoney(order.taxTotal, shop.currency))}</span></div>
+        ${order.roundOffAmount && Math.abs(order.roundOffAmount) > 0.0001 ? `<div style="display:flex;justify-content:space-between;margin-top:2px;"><span>Round Off</span><span>${order.roundOffAmount > 0 ? '+' : '-'}${escapeHtml(formatMoney(Math.abs(order.roundOffAmount), shop.currency))}</span></div>` : ''}
         <div style="margin-top:6px;padding:6px 4px;border-top:2px solid #000;border-bottom:2px solid #000;display:flex;justify-content:space-between;align-items:center;font-weight:900;font-size:${sz.total};">
           <span>GRAND TOTAL</span>
           <span>${escapeHtml(formatMoney(order.grandTotal, shop.currency))}</span>
@@ -1007,10 +1052,10 @@ async function buildRichThermalReceiptHtml(
         ${order.changeDue > 0 ? `<div style="display:flex;justify-content:space-between;font-weight:800;"><span>Change Returned</span><span>${escapeHtml(formatMoney(order.changeDue, shop.currency))}</span></div>` : ''}
       </div>
 
-      ${(barcodeSvg || qrSvg) ? `
+      ${(barcodeSvg || customQrImage || qrSvg) ? `
         <div style="margin-top:8px;padding-top:8px;border-top:1px dashed #334155;text-align:center;">
           ${barcodeSvg ? `<div style="margin-bottom:8px;">${barcodeSvg}</div>` : ''}
-          ${qrSvg ? `<div style="display:inline-block;padding:4px;border:1px solid #cbd5e1;margin:0 auto 4px;">${qrSvg}</div><div style="font-size:${sz.meta};font-weight:800;letter-spacing:0.3px;">${escapeHtml(activeQrHeading)}</div><div style="font-size:8.5px;word-break:break-all;">${escapeHtml(customQrRaw ? customQrRaw : (websiteDisplay || websiteQrUrl))}</div>` : ''}
+          ${customQrImage ? `<div style="display:inline-block;padding:4px;border:1px solid #cbd5e1;margin:0 auto 4px;background:#fff;"><img src="${customQrImage}" alt="${escapeHtml(activeQrHeading)}" style="width:${isNarrow ? '98px' : '114px'};height:${isNarrow ? '98px' : '114px'};object-fit:contain;image-rendering:pixelated;display:block;" /></div><div style="font-size:${sz.meta};font-weight:800;letter-spacing:0.3px;">${escapeHtml(activeQrHeading)}</div>${customQrRaw ? `<div style="font-size:8.5px;word-break:break-all;">${escapeHtml(customQrRaw)}</div>` : ''}` : (qrSvg ? `<div style="display:inline-block;padding:4px;border:1px solid #cbd5e1;margin:0 auto 4px;">${qrSvg}</div><div style="font-size:${sz.meta};font-weight:800;letter-spacing:0.3px;">${escapeHtml(activeQrHeading)}</div><div style="font-size:8.5px;word-break:break-all;">${escapeHtml(customQrRaw ? customQrRaw : (websiteDisplay || websiteQrUrl))}</div>` : '')}
         </div>
       ` : ''}
 
@@ -1308,13 +1353,7 @@ export async function scanAllAvailablePrinters(): Promise<DiscoveryScanSummary> 
         platform?: string;
         subnets?: string[];
         localBridgeActive?: boolean;
-        osPrinters?: Array<{
-          name: string;
-          port?: string;
-          driver?: string;
-          source?: 'spooler' | 'usb_pnp';
-          usb?: boolean;
-        }>;
+        osPrinters?: Array<{ name: string; port?: string; driver?: string }>;
       };
       if (json.platform) platform = json.platform;
       if (Array.isArray(json.subnets) && json.subnets.length > 0) subnets = json.subnets;
@@ -1323,16 +1362,13 @@ export async function scanAllAvailablePrinters(): Promise<DiscoveryScanSummary> 
           if (!candidates.some((c) => c.printerName === osp.name)) {
             const isDirectLinuxUsb =
               osp.name.startsWith('/dev/') || osp.driver === 'Direct Linux USB Printer';
-            const isUsbPnp = osp.source === 'usb_pnp' || osp.driver === 'USB PnP Hardware Device';
             candidates.push({
-              id: `${isUsbPnp ? 'pnp' : 'os'}-${osp.name}`,
+              id: `os-${osp.name}`,
               label: osp.name,
               printerName: osp.name,
-              connectionType: isDirectLinuxUsb || isUsbPnp ? 'usb' : 'system',
-              source: isUsbPnp ? 'usb_pnp' : 'os_spooler',
-              note: isUsbPnp
-                ? 'USB printer hardware detected (direct ESC/POS over USB cable)'
-                : [osp.driver, osp.port].filter(Boolean).join(' · ') || 'Installed OS Printer',
+              connectionType: isDirectLinuxUsb ? 'usb' : 'system',
+              source: 'os_spooler',
+              note: [osp.driver, osp.port].filter(Boolean).join(' · ') || 'Installed OS Printer',
             });
           }
         }
@@ -2217,13 +2253,23 @@ export async function dispatchCashDrawerKick(
 
 export async function dispatchThermalPrintJob(
   printer: PrinterDeviceConfig,
-  jobType: 'customer_receipt' | 'kitchen_kot' | 'shift_z_report' | 'test_print',
+  jobType:
+    | 'customer_receipt'
+    | 'kitchen_kot'
+    | 'shift_z_report'
+    | 'delivery_report'
+    | 'delivery_slip'
+    | 'rider_cod_settlement'
+    | 'rider_manifest'
+    | 'day_preview_report'
+    | 'inventory_reorder'
+    | 'test_print',
   textPayload: string,
   structuredReceipt?: StructuredReceiptPrintData,
   options?: { openCashDrawer?: boolean; drawerPin?: 2 | 5 }
 ): Promise<{ ok: boolean; modeUsed: string; message: string }> {
   playPosBeep('print');
-  let lastServerPrintMessage = '';
+  lastAndroidUsbError = '';
 
   const paperWidth = printer.paperWidth || '80mm';
   const compatMode: EscPosCompatMode = isLegacyEscPosPrinter(
@@ -2242,6 +2288,16 @@ export async function dispatchThermalPrintJob(
         useFontB: resolvedUseFontB,
       }
     : undefined;
+  const customQrRasterBytes =
+    enrichedStructured &&
+    enrichedStructured.showQr !== false &&
+    enrichedStructured.shop.customBillQrImageDataUrl
+      ? await buildCustomQrEscPosRasterBytes(
+          enrichedStructured.shop.customBillQrImageDataUrl,
+          paperWidth
+        )
+      : null;
+
   const baseEscPosBytes = enrichedStructured
     ? buildStructuredCustomerReceiptEscPosBytes(
         enrichedStructured,
@@ -2249,7 +2305,8 @@ export async function dispatchThermalPrintJob(
         printer.escposColumns,
         resolvedTextSize,
         resolvedUseFontB,
-        compatMode
+        compatMode,
+        customQrRasterBytes
       )
     : buildEscPosPayloadBytes(textPayload, compatMode);
 
@@ -2266,16 +2323,7 @@ export async function dispatchThermalPrintJob(
       110
     );
     if (logoRaster && baseEscPosBytes.length >= 2) {
-      // Center the branch logo, then restore left alignment for the receipt body
-      const centerOn = new Uint8Array([0x1b, 0x61, 0x01]);
-      const leftOn = new Uint8Array([0x1b, 0x61, 0x00]);
-      parts.push(
-        baseEscPosBytes.subarray(0, 2),
-        centerOn,
-        logoRaster,
-        leftOn,
-        baseEscPosBytes.subarray(2)
-      );
+      parts.push(baseEscPosBytes.subarray(0, 2), logoRaster, baseEscPosBytes.subarray(2));
     } else {
       parts.push(baseEscPosBytes);
     }
@@ -2357,11 +2405,11 @@ export async function dispatchThermalPrintJob(
       };
     }
 
-    return {
-      ok: false,
-      modeUsed: 'android_usb_error',
-      message: usbRes.error || 'USB printer not ready. Check USB cable, power, and USB permission.',
-    };
+    // Native USB route failed (permission denied / device busy / not ready).
+    // Remember why and keep trying every other local route below so a print
+    // still happens instead of giving up — local printing always wins.
+    lastAndroidUsbError =
+      usbRes.error || 'USB printer not ready. Check USB cable, power, and USB permission.';
   }
 
   // 2. Direct paired WebUSB printer (supports multi-interface CDC-ACM & page reload recovery)
@@ -2489,7 +2537,6 @@ export async function dispatchThermalPrintJob(
           message: `Printed directly via ESC/POS on ${printer.label} (${json.targetBridge || printer.printerName})`,
         };
       }
-      if (json.message) lastServerPrintMessage = json.message;
     } catch {
       // Fall through below
     }
@@ -2501,7 +2548,7 @@ export async function dispatchThermalPrintJob(
       ok: false,
       modeUsed: 'usb_error',
       message:
-        lastServerPrintMessage ||
+        lastAndroidUsbError ||
         lastWebUsbError ||
         'USB printer is detected by your OS, but browser cannot write directly to it. Click Printers -> Pair Serial / COM, use the Android APK / Desktop app, or switch to System / OS mode.',
     };
@@ -2530,3 +2577,84 @@ export async function dispatchThermalPrintJob(
     message: 'Printing is unavailable in this environment.',
   };
 }
+
+export const PRINT_STATION_STORAGE_KEY = 'trivox_pos_print_station_v1';
+
+function detectDefaultStationRole(): 'counter_host' | 'mobile_client' {
+  if (typeof window === 'undefined') return 'counter_host';
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
+  const looksMobilePhone =
+    window.innerWidth < 768 || (/Android|iPhone/i.test(ua) && window.innerWidth < 820);
+  return looksMobilePhone ? 'mobile_client' : 'counter_host';
+}
+
+function getOrCreateStationDeviceId(): string {
+  if (typeof window === 'undefined') return `dev_${Date.now()}`;
+  const key = 'trivox_pos_station_device_id';
+  const existing = window.localStorage.getItem(key);
+  if (existing && existing.trim()) return existing.trim();
+  const created = `DEV-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
+  window.localStorage.setItem(key, created);
+  return created;
+}
+
+export function loadDevicePrintStationConfig(): import('../types/pos').PrintStationConfig {
+  const defaultRole = detectDefaultStationRole();
+  const deviceId = getOrCreateStationDeviceId();
+  const defaultName =
+    defaultRole === 'counter_host' ? 'Counter Tablet (Main)' : 'Mobile Order Terminal';
+  if (typeof window === 'undefined') {
+    return {
+      deviceId,
+      deviceName: defaultName,
+      role: defaultRole,
+      autoPrintRemoteBills: true,
+      autoPrintRemoteKots: true,
+      autoRoutePrintsToCounter: true,
+    };
+  }
+  try {
+    const raw = window.localStorage.getItem(PRINT_STATION_STORAGE_KEY);
+    if (!raw) {
+      const fresh = {
+        deviceId,
+        deviceName: defaultName,
+        role: defaultRole,
+        autoPrintRemoteBills: true,
+        autoPrintRemoteKots: true,
+        autoRoutePrintsToCounter: true,
+      };
+      window.localStorage.setItem(PRINT_STATION_STORAGE_KEY, JSON.stringify(fresh));
+      return fresh;
+    }
+    const parsed = JSON.parse(raw) as Partial<import('../types/pos').PrintStationConfig>;
+    const role = parsed.role === 'mobile_client' || parsed.role === 'counter_host' ? parsed.role : defaultRole;
+    return {
+      deviceId: parsed.deviceId || deviceId,
+      deviceName: parsed.deviceName || (role === 'counter_host' ? 'Counter Tablet (Main)' : 'Mobile Order Terminal'),
+      role,
+      autoPrintRemoteBills: parsed.autoPrintRemoteBills !== false,
+      autoPrintRemoteKots: parsed.autoPrintRemoteKots !== false,
+      autoRoutePrintsToCounter: parsed.autoRoutePrintsToCounter !== false,
+    };
+  } catch {
+    return {
+      deviceId,
+      deviceName: defaultName,
+      role: defaultRole,
+      autoPrintRemoteBills: true,
+      autoPrintRemoteKots: true,
+      autoRoutePrintsToCounter: true,
+    };
+  }
+}
+
+export function saveDevicePrintStationConfig(cfg: import('../types/pos').PrintStationConfig): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(PRINT_STATION_STORAGE_KEY, JSON.stringify(cfg));
+  } catch {
+    // Ignore storage quota error
+  }
+}
+

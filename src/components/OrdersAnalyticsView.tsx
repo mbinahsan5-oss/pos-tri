@@ -3,15 +3,26 @@ import {
   AlertTriangle,
   Award,
   BarChart3,
+  Bike,
   Calendar,
   CalendarRange,
+  CheckCircle2,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ChevronUp,
   Download,
+  Eye,
   FileSpreadsheet,
+  Filter,
+  MessageCircle,
+  Phone,
   Printer,
   RotateCcw,
   Search,
   Sparkles,
   TrendingUp,
+  Undo2,
   Users,
   Wallet,
   X,
@@ -19,6 +30,8 @@ import {
 } from 'lucide-react';
 import type {
   Category,
+  DeliveryDispatchStatus,
+  DeliveryInfo,
   ExpenseEntry,
   KdsTicket,
   MenuItem,
@@ -26,7 +39,10 @@ import type {
   OrderItem,
   OrderStatus,
   OrderType,
+  PaymentMethod,
+  PrintStationConfig,
   PrinterSettings,
+  RemotePrintJobType,
   ShiftSession,
   ShopConfig,
   StaffUser,
@@ -34,17 +50,28 @@ import type {
 import {
   computeCustomRangeBreakdown,
   computeDailyExecutiveComparison,
+  computeDeliveryAnalytics,
   computeItemLineTotals,
   computeSalesAnalytics,
+  type DeliveryRiderStats,
   filterRecordsByDateRange,
+  formatDeliveryAnalyticsReportText,
+  formatDeliveryDispatchSlipText,
+  formatDeliveryRiderSettlementSlipText,
   formatMoney,
   formatOrdersCsv,
+  formatRiderManifestThermalText,
+  getBusinessDateKey,
+  getBusinessDayWindowLabel,
+  getPreviousBusinessDateKey,
   hasPermission,
-  parseLocalDateBounds,
+  parseBusinessDateBounds,
   roundMoney,
   toLocalDateKey,
 } from '../core/posEngine';
+import { exportTextFileWithAndroidSupport } from '../services/backupService';
 import { exportFullReportWorkbook } from '../services/excelExportService';
+import { dispatchThermalPrintJob } from '../services/printerService';
 import { playPosBeep } from '../services/soundService';
 import { ReceiptPreviewModal } from './ReceiptPreviewModal';
 import { A4ReportPreviewModal } from './A4ReportPreviewModal';
@@ -59,7 +86,24 @@ interface OrdersAnalyticsViewProps {
   menuItems: MenuItem[];
   kdsTickets: KdsTicket[];
   printers: PrinterSettings;
+  printStation?: PrintStationConfig;
+  /** True only when this device is signed into a verified Google cloud account — relay prints require it. */
+  canRelayPrints?: boolean;
+  onEnqueueRemotePrint?: (params: {
+    jobType: RemotePrintJobType;
+    targetPrinter: 'customer' | 'kot';
+    order?: Order;
+    textPayload: string;
+  }) => Promise<{ ok: boolean; message: string }>;
   onVoidOrder: (orderId: string, reason: string) => void;
+  onRefundOrder?: (
+    orderId: string,
+    opts: { reason: string; method: PaymentMethod; restock: boolean }
+  ) => { ok: boolean; message: string };
+  onUpdateDeliveryInfo?: (orderId: string, patch: Partial<DeliveryInfo>) => void;
+  onSettleRiderCod?: (
+    riderName: string
+  ) => { ok: boolean; count: number; totalAmount: number; message: string };
   onReorderOrder?: (items: OrderItem[]) => void;
 }
 
@@ -67,10 +111,14 @@ type DateRangeFilter = 'today' | 'yesterday' | 'week' | '30d' | 'all' | 'custom'
 type ChartViewMode = 'auto' | 'daily' | 'hourly';
 type RankingTab = 'items' | 'staff';
 
-function shiftDays(daysOffset: number): string {
-  const now = new Date();
-  const target = new Date(now.getFullYear(), now.getMonth(), now.getDate() + daysOffset);
-  return toLocalDateKey(target);
+function shiftBusinessDays(baseKey: string, daysOffset: number): string {
+  const [y, m, d] = baseKey.split('-').map(Number);
+  if (!y || !m || !d) {
+    const dt = new Date();
+    dt.setDate(dt.getDate() + daysOffset);
+    return toLocalDateKey(dt);
+  }
+  return toLocalDateKey(new Date(y, m - 1, d + daysOffset));
 }
 
 export const OrdersAnalyticsView: React.FC<OrdersAnalyticsViewProps> = ({
@@ -83,21 +131,41 @@ export const OrdersAnalyticsView: React.FC<OrdersAnalyticsViewProps> = ({
   menuItems,
   kdsTickets,
   printers,
+  printStation,
+  canRelayPrints,
+  onEnqueueRemotePrint,
   onVoidOrder,
+  onRefundOrder,
+  onUpdateDeliveryInfo,
+  onSettleRiderCod,
   onReorderOrder,
 }) => {
-  const todayStr = toLocalDateKey(new Date());
-  const yesterdayDateStr = shiftDays(-1);
+  const [riderBanner, setRiderBanner] = useState<string>('');
+  const todayStr = getBusinessDateKey(new Date(), shop);
+  const yesterdayDateStr = getPreviousBusinessDateKey(todayStr);
   const [search, setSearch] = useState('');
   const [dateRange, setDateRange] = useState<DateRangeFilter>('today');
-  const [customStartDate, setCustomStartDate] = useState<string>(() => shiftDays(-6));
+  const [customStartDate, setCustomStartDate] = useState<string>(() => shiftBusinessDays(todayStr, -6));
   const [customEndDate, setCustomEndDate] = useState<string>(() => todayStr);
   const [chartMode, setChartMode] = useState<ChartViewMode>('auto');
   const [rankingTab, setRankingTab] = useState<RankingTab>('items');
   const [statusFilter, setStatusFilter] = useState<'all' | OrderStatus>('all');
   const [typeFilter, setTypeFilter] = useState<'all' | OrderType>('all');
   const [paymentFilter, setPaymentFilter] = useState<'all' | 'cash' | 'card' | 'bank' | 'online'>('all');
+  const [riderFilter, setRiderFilter] = useState<string>('all');
+  const [delivDispatchFilter, setDelivDispatchFilter] = useState<'all' | DeliveryDispatchStatus>('all');
+  const [delivCodFilter, setDelivCodFilter] = useState<
+    'all' | 'unsettled_cod' | 'settled_cod' | 'digital'
+  >('all');
+  const [delivZoneFilter, setDelivZoneFilter] = useState<string>('all');
+  const [delivSearch, setDelivSearch] = useState<string>('');
+  const [expandedRider, setExpandedRider] = useState<string | null>(null);
+  const [dayPreviewOpen, setDayPreviewOpen] = useState(false);
+  const [dayPreviewDate, setDayPreviewDate] = useState<string>(() => todayStr);
   const [showA4Modal, setShowA4Modal] = useState(false);
+  const [a4InitialSheet, setA4InitialSheet] = useState<'summary' | 'ledger' | 'shifts' | 'inventory' | 'delivery'>('summary');
+  const [deliveryFeedback, setDeliveryFeedback] = useState('');
+  const [dayPreviewFeedback, setDayPreviewFeedback] = useState('');
   const [exportingExcel, setExportingExcel] = useState(false);
   const [reprintTarget, setReprintTarget] = useState<{
     order: Order;
@@ -105,13 +173,19 @@ export const OrdersAnalyticsView: React.FC<OrdersAnalyticsViewProps> = ({
   } | null>(null);
   const [voidTarget, setVoidTarget] = useState<Order | null>(null);
   const [voidReason, setVoidReason] = useState('');
+  const [refundTarget, setRefundTarget] = useState<Order | null>(null);
+  const [refundReason, setRefundReason] = useState('');
+  const [refundMethod, setRefundMethod] = useState<PaymentMethod>('cash');
+  const [refundRestock, setRefundRestock] = useState(true);
+  const [refundError, setRefundError] = useState('');
+  const [refundFeedback, setRefundFeedback] = useState('');
 
   const canVoid = hasPermission(currentUser.role, 'pos_void_order');
 
   const { activeStartStr, activeEndStr, periodLabel, isMultiDay } = useMemo(() => {
-    const yesterdayStr = shiftDays(-1);
-    const weekAgoStr = shiftDays(-6);
-    const monthAgoStr = shiftDays(-29);
+    const yesterdayStr = getPreviousBusinessDateKey(todayStr);
+    const weekAgoStr = shiftBusinessDays(todayStr, -6);
+    const monthAgoStr = shiftBusinessDays(todayStr, -29);
 
     if (dateRange === 'today') {
       return {
@@ -173,31 +247,152 @@ export const OrdersAnalyticsView: React.FC<OrdersAnalyticsViewProps> = ({
         orders,
         (o) => o.settledAt || o.createdAt,
         activeStartStr,
-        activeEndStr
+        activeEndStr,
+        shop
       ),
-    [orders, activeStartStr, activeEndStr]
+    [orders, activeStartStr, activeEndStr, shop]
   );
 
   const expensesInRange = useMemo(
-    () => filterRecordsByDateRange(expenses, (e) => e.createdAt, activeStartStr, activeEndStr),
-    [expenses, activeStartStr, activeEndStr]
+    () => filterRecordsByDateRange(expenses, (e) => e.createdAt, activeStartStr, activeEndStr, shop),
+    [expenses, activeStartStr, activeEndStr, shop]
   );
 
   const shiftsInRange = useMemo(() => {
     if (!activeStartStr && !activeEndStr) return shifts;
-    const { startMs, endMs } = parseLocalDateBounds(activeStartStr, activeEndStr);
+    const { startMs, endMs } = parseBusinessDateBounds(activeStartStr, activeEndStr, shop);
     return shifts.filter((sh) => {
       const opened = new Date(sh.openedAt).getTime();
       const closed = sh.closedAt ? new Date(sh.closedAt).getTime() : Date.now();
       return (endMs === null || opened <= endMs) && (startMs === null || closed >= startMs);
     });
-  }, [shifts, activeStartStr, activeEndStr]);
+  }, [shifts, activeStartStr, activeEndStr, shop]);
 
   const analytics = useMemo(() => computeSalesAnalytics(ordersInRange), [ordersInRange]);
+  const deliveryAnalytics = useMemo(() => computeDeliveryAnalytics(ordersInRange), [ordersInRange]);
+
+  const deliveryZones = useMemo(() => {
+    const zones = new Set<string>();
+    for (const o of ordersInRange) {
+      if (o.orderType !== 'delivery') continue;
+      const z = (o.deliveryInfo?.zone || '').trim();
+      if (z) zones.add(z);
+    }
+    return Array.from(zones).sort((a, b) => a.localeCompare(b));
+  }, [ordersInRange]);
+
+  const hasActiveDeliveryFilters = Boolean(
+    riderFilter !== 'all' ||
+      delivDispatchFilter !== 'all' ||
+      delivCodFilter !== 'all' ||
+      delivZoneFilter !== 'all' ||
+      delivSearch.trim()
+  );
+
+  const filteredDeliveryOrders = useMemo(() => {
+    const q = delivSearch.trim().toLowerCase();
+    return ordersInRange.filter((o) => {
+      if (o.orderType !== 'delivery') return false;
+      const rName = (o.deliveryInfo?.riderName || '').trim() || 'Unassigned';
+      if (riderFilter !== 'all' && rName !== riderFilter) return false;
+
+      const dispatchSt: DeliveryDispatchStatus =
+        o.deliveryInfo?.dispatchStatus || (o.status === 'settled' ? 'delivered' : 'pending');
+      if (delivDispatchFilter !== 'all' && dispatchSt !== delivDispatchFilter) return false;
+
+      const zoneVal = (o.deliveryInfo?.zone || '').trim();
+      if (delivZoneFilter !== 'all' && zoneVal !== delivZoneFilter) return false;
+
+      if (delivCodFilter !== 'all') {
+        const cashAmt = Math.max(
+          0,
+          o.payments.filter((p) => p.method === 'cash').reduce((s, p) => s + p.amount, 0) -
+            o.changeDue
+        );
+        const digitalAmt = o.payments
+          .filter((p) => p.method !== 'cash')
+          .reduce((s, p) => s + p.amount, 0);
+        const isCodOrder = o.status !== 'settled' || cashAmt > 0 || digitalAmt === 0;
+        if (delivCodFilter === 'unsettled_cod' && (!isCodOrder || o.deliveryInfo?.codSettled)) {
+          return false;
+        }
+        if (delivCodFilter === 'settled_cod' && (!isCodOrder || !o.deliveryInfo?.codSettled)) {
+          return false;
+        }
+        if (delivCodFilter === 'digital' && digitalAmt <= 0) {
+          return false;
+        }
+      }
+
+      if (!q) return true;
+      return (
+        o.orderNumber.toLowerCase().includes(q) ||
+        String(o.tokenNumber).includes(q) ||
+        rName.toLowerCase().includes(q) ||
+        (o.deliveryInfo?.customerName || o.customerName || '').toLowerCase().includes(q) ||
+        (o.deliveryInfo?.phone || o.customerPhone || '').toLowerCase().includes(q) ||
+        (o.deliveryInfo?.address || '').toLowerCase().includes(q) ||
+        zoneVal.toLowerCase().includes(q)
+      );
+    });
+  }, [
+    ordersInRange,
+    riderFilter,
+    delivDispatchFilter,
+    delivCodFilter,
+    delivZoneFilter,
+    delivSearch,
+  ]);
+
+  const filteredDeliveryAnalytics = useMemo(
+    () => computeDeliveryAnalytics(filteredDeliveryOrders),
+    [filteredDeliveryOrders]
+  );
+
+  const dayPreviewData = useMemo(() => {
+    const prevKey = getPreviousBusinessDateKey(dayPreviewDate);
+    const comparison = computeDailyExecutiveComparison(
+      orders,
+      expenses,
+      menuItems,
+      dayPreviewDate,
+      prevKey,
+      shop
+    );
+    const dayOrders = filterRecordsByDateRange(
+      orders,
+      (o) => o.settledAt || o.createdAt,
+      dayPreviewDate,
+      dayPreviewDate,
+      shop
+    );
+    const dayDelivery = computeDeliveryAnalytics(dayOrders);
+    const itemMap = new Map<string, { name: string; qty: number; revenue: number }>();
+    for (const o of dayOrders) {
+      if (o.status !== 'settled') continue;
+      for (const item of o.items) {
+        const cur = itemMap.get(item.name) || { name: item.name, qty: 0, revenue: 0 };
+        cur.qty += item.quantity;
+        cur.revenue = roundMoney(cur.revenue + computeItemLineTotals(item).netLine);
+        itemMap.set(item.name, cur);
+      }
+    }
+    const topItems = Array.from(itemMap.values())
+      .sort((a, b) => b.revenue - a.revenue)
+      .slice(0, 5);
+    return {
+      metrics: comparison.today,
+      prevMetrics: comparison.yesterday,
+      deltas: comparison.deltas,
+      delivery: dayDelivery,
+      topItems,
+      totalRecords: dayOrders.length,
+    };
+  }, [dayPreviewDate, orders, expenses, menuItems, shop]);
 
   const rangeBreakdown = useMemo(
-    () => computeCustomRangeBreakdown(ordersInRange, expensesInRange, activeStartStr, activeEndStr),
-    [ordersInRange, expensesInRange, activeStartStr, activeEndStr]
+    () => computeCustomRangeBreakdown(ordersInRange, expensesInRange, activeStartStr, activeEndStr, shop),
+    [ordersInRange, expensesInRange, activeStartStr, activeEndStr, shop]
   );
 
   const categoryBreakdown = useMemo(() => {
@@ -239,6 +434,11 @@ export const OrdersAnalyticsView: React.FC<OrdersAnalyticsViewProps> = ({
     return ordersInRange.filter((o) => {
       if (statusFilter !== 'all' && o.status !== statusFilter) return false;
       if (typeFilter !== 'all' && o.orderType !== typeFilter) return false;
+      if (riderFilter !== 'all') {
+        if (o.orderType !== 'delivery') return false;
+        const rName = (o.deliveryInfo?.riderName || '').trim() || 'Unassigned';
+        if (rName !== riderFilter) return false;
+      }
       if (paymentFilter !== 'all') {
         const hasMatch = o.payments.some((p) => {
           if (paymentFilter === 'online') {
@@ -255,10 +455,12 @@ export const OrdersAnalyticsView: React.FC<OrdersAnalyticsViewProps> = ({
         (o.tableName || '').toLowerCase().includes(q) ||
         (o.customerName || '').toLowerCase().includes(q) ||
         (o.customerPhone || '').toLowerCase().includes(q) ||
+        (o.deliveryInfo?.riderName || '').toLowerCase().includes(q) ||
+        (o.deliveryInfo?.zone || '').toLowerCase().includes(q) ||
         o.createdByName.toLowerCase().includes(q)
       );
     });
-  }, [ordersInRange, search, statusFilter, typeFilter, paymentFilter]);
+  }, [ordersInRange, search, statusFilter, typeFilter, paymentFilter, riderFilter]);
 
   const dailyComparison = useMemo(
     () =>
@@ -267,9 +469,10 @@ export const OrdersAnalyticsView: React.FC<OrdersAnalyticsViewProps> = ({
         expenses,
         menuItems,
         todayStr,
-        yesterdayDateStr
+        yesterdayDateStr,
+        shop
       ),
-    [orders, expenses, menuItems, todayStr, yesterdayDateStr]
+    [orders, expenses, menuItems, todayStr, yesterdayDateStr, shop]
   );
 
   // Use the selected single-day hourly breakdown when viewing Today or Yesterday, otherwise rolling 8h
@@ -317,21 +520,205 @@ export const OrdersAnalyticsView: React.FC<OrdersAnalyticsViewProps> = ({
 
   const selectedDayCount = useMemo(() => {
     if (!activeStartStr || !activeEndStr) return rangeBreakdown.dailySeries.length;
-    const { startMs, endMs } = parseLocalDateBounds(activeStartStr, activeEndStr);
+    const { startMs, endMs } = parseBusinessDateBounds(activeStartStr, activeEndStr, shop);
     if (startMs === null || endMs === null) return 1;
     return Math.max(1, Math.round((endMs - startMs) / 86400000));
-  }, [activeStartStr, activeEndStr, rangeBreakdown.dailySeries.length]);
+  }, [activeStartStr, activeEndStr, rangeBreakdown.dailySeries.length, shop]);
+
+  const shouldRelayToCounter = Boolean(
+    printStation?.role === 'mobile_client' &&
+      printStation.autoRoutePrintsToCounter !== false &&
+      onEnqueueRemotePrint &&
+      canRelayPrints
+  );
 
   const handleExportCsv = () => {
     playPosBeep('add');
     const csv = formatOrdersCsv(filteredOrders);
-    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `TrivoxPOS_${shop.shop_id}_Orders_${new Date().toISOString().slice(0, 10)}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
+    exportTextFileWithAndroidSupport(
+      csv,
+      `TrivoxPOS_${shop.shop_id}_Orders_${new Date().toISOString().slice(0, 10)}.csv`,
+      'text/csv;charset=utf-8;'
+    );
+  };
+
+  const handleExportDeliveryCsv = () => {
+    playPosBeep('add');
+    const header = [
+      'Rider',
+      'RiderPhone',
+      'OrderNumbers',
+      'TotalDeliveries',
+      'Settled',
+      'Active',
+      'Pending',
+      'OutForDelivery',
+      'Delivered',
+      'DeliveryCharges',
+      'CashCollected',
+      'UnsettledCOD',
+      'SettledCOD',
+      'DigitalCollected',
+      'TotalSales',
+    ].join(',');
+    const esc = (v: string | number) => {
+      const s = String(v);
+      return s.includes(',') || s.includes('"') ? `"${s.replace(/"/g, '""')}"` : s;
+    };
+    const riderRows = filteredDeliveryAnalytics.riders.map((r) =>
+      [
+        esc(r.riderName),
+        esc(r.riderPhone || ''),
+        esc(r.orderNumbers.join(' | ')),
+        r.totalDeliveries,
+        r.settledDeliveries,
+        r.activeDeliveries,
+        r.pendingCount,
+        r.outForDeliveryCount,
+        r.deliveredCount,
+        r.totalDeliveryCharges,
+        r.cashCollected,
+        r.unsettledCodTotal,
+        r.settledCodTotal,
+        r.digitalCollected,
+        r.totalSales,
+      ].join(',')
+    );
+    const ordersCsv = formatOrdersCsv(filteredDeliveryAnalytics.orders);
+    const combined = `${header}\n${riderRows.join('\n')}\n\n${ordersCsv}`;
+    exportTextFileWithAndroidSupport(
+      combined,
+      `TrivoxPOS_${shop.shop_id}_Delivery_Analytics_${new Date().toISOString().slice(0, 10)}.csv`,
+      'text/csv;charset=utf-8;'
+    );
+  };
+
+  const handlePrintThermalDeliveryAnalytics = (targetRider?: string) => {
+    const resolvedCols = printers.customerPrinter.paperWidth === '58mm' ? 32 : 42;
+    const text = formatDeliveryAnalyticsReportText(
+      shop,
+      filteredDeliveryOrders,
+      periodLabel,
+      resolvedCols,
+      targetRider
+    );
+    if (shouldRelayToCounter && onEnqueueRemotePrint) {
+      void onEnqueueRemotePrint({
+        jobType: 'delivery_slip',
+        targetPrinter: 'customer',
+        textPayload: text,
+      }).then((res) => {
+        if (!res.ok) playPosBeep('error');
+        setDeliveryFeedback(res.message);
+        setTimeout(() => setDeliveryFeedback(''), 4500);
+      });
+      return;
+    }
+    void dispatchThermalPrintJob(printers.customerPrinter, 'delivery_report', text).then((res) => {
+      if (!res.ok) playPosBeep('error');
+      setDeliveryFeedback(
+        res.ok
+          ? `Printed Delivery Analytics${targetRider ? ` (${targetRider})` : ''} to ${printers.customerPrinter.label}: ${res.message}`
+          : `Thermal print failed: ${res.message}`
+      );
+      setTimeout(() => setDeliveryFeedback(''), 4500);
+    });
+  };
+
+  const handlePrintRiderManifest = (riderStat: DeliveryRiderStats) => {
+    const resolvedCols = printers.customerPrinter.paperWidth === '58mm' ? 32 : 42;
+    const text = formatRiderManifestThermalText(
+      shop,
+      riderStat,
+      filteredDeliveryOrders,
+      periodLabel,
+      resolvedCols
+    );
+    if (shouldRelayToCounter && onEnqueueRemotePrint) {
+      void onEnqueueRemotePrint({
+        jobType: 'delivery_slip',
+        targetPrinter: 'customer',
+        textPayload: text,
+      }).then((res) => {
+        if (!res.ok) playPosBeep('error');
+        setDeliveryFeedback(res.message);
+        setTimeout(() => setDeliveryFeedback(''), 4500);
+      });
+      return;
+    }
+    void dispatchThermalPrintJob(printers.customerPrinter, 'rider_manifest', text).then((res) => {
+      if (!res.ok) playPosBeep('error');
+      setDeliveryFeedback(
+        res.ok
+          ? `Printed Rider Manifest (${riderStat.riderName}) to ${printers.customerPrinter.label}`
+          : `Manifest print failed: ${res.message}`
+      );
+      setTimeout(() => setDeliveryFeedback(''), 4500);
+    });
+  };
+
+  const handlePrintDayPreviewThermal = () => {
+    const cols = printers.customerPrinter.paperWidth === '58mm' ? 32 : 42;
+    const hr = '='.repeat(cols);
+    const dash = '-'.repeat(cols);
+    const lr = (left: string, right: string) => {
+      const gap = Math.max(1, cols - left.length - right.length);
+      return `${left}${' '.repeat(gap)}${right}`;
+    };
+    const m = dayPreviewData.metrics;
+    const d = dayPreviewData.delivery;
+    const lines = [
+      shop.name.toUpperCase(),
+      `DAY PREVIEW REPORT · ${dayPreviewDate}`,
+      `Hours: ${getBusinessDayWindowLabel(shop)}`,
+      hr,
+      lr('Settled Orders', String(m.ordersCount)),
+      lr('Voided Orders', String(m.voidedCount)),
+      lr('Avg Ticket', formatMoney(m.avgTicket, shop.currency)),
+      dash,
+      lr('Gross Revenue', formatMoney(m.revenue, shop.currency)),
+      lr('Expenses', formatMoney(m.expensesTotal, shop.currency)),
+      lr('Net Profit', formatMoney(m.netProfit, shop.currency)),
+      dash,
+      lr('Cash Sales', formatMoney(m.cashSales, shop.currency)),
+      lr('Card Sales', formatMoney(m.cardSales, shop.currency)),
+      lr('Bank Transfer', formatMoney(m.bankSales, shop.currency)),
+      lr('Raast / Online', formatMoney(m.onlineSales, shop.currency)),
+      dash,
+      lr('Deliveries', String(d.totalOrders)),
+      lr('Delivery Fees', formatMoney(d.totalDeliveryFees, shop.currency)),
+      lr('Delivery Sales', formatMoney(d.grossSales, shop.currency)),
+      hr,
+      ...dayPreviewData.topItems.map((it) =>
+        lr(`${it.qty}x ${it.name.slice(0, cols - 14)}`, formatMoney(it.revenue, shop.currency))
+      ),
+      dash,
+      `Printed: ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`,
+    ];
+    const payload = lines.join('\n');
+    if (shouldRelayToCounter && onEnqueueRemotePrint) {
+      void onEnqueueRemotePrint({
+        jobType: 'delivery_slip',
+        targetPrinter: 'customer',
+        textPayload: payload,
+      }).then((res) => {
+        if (!res.ok) playPosBeep('error');
+        setDayPreviewFeedback(res.message);
+        setTimeout(() => setDayPreviewFeedback(''), 4000);
+      });
+      return;
+    }
+    void dispatchThermalPrintJob(printers.customerPrinter, 'day_preview_report', payload).then(
+      (res) => {
+        if (!res.ok) playPosBeep('error');
+        setDayPreviewFeedback(
+          res.ok
+            ? `Printed Single-Day Preview (${dayPreviewDate}) to ${printers.customerPrinter.label}`
+            : `Print failed: ${res.message}`
+        );
+        setTimeout(() => setDayPreviewFeedback(''), 4000);
+      }
+    );
   };
 
   const handleExportExcelA4 = async () => {
@@ -356,7 +743,7 @@ export const OrdersAnalyticsView: React.FC<OrdersAnalyticsViewProps> = ({
   const applyQuickCustomPreset = (daysBack: number) => {
     playPosBeep('tap');
     setDateRange('custom');
-    setCustomStartDate(shiftDays(-daysBack));
+    setCustomStartDate(shiftBusinessDays(todayStr, -daysBack));
     setCustomEndDate(todayStr);
   };
 
@@ -370,7 +757,7 @@ export const OrdersAnalyticsView: React.FC<OrdersAnalyticsViewProps> = ({
   };
 
   return (
-    <div className="flex-1 min-h-0 overflow-y-auto pos-scroll p-5 space-y-5">
+    <div className="flex-1 min-h-0 overflow-y-auto pos-scroll p-3 sm:p-5 space-y-4 sm:space-y-5">
       {/* Executive Command Header & Custom Date Analytics Bar */}
       <div className="glass-bubble-panel rounded-[24px] p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -380,7 +767,8 @@ export const OrdersAnalyticsView: React.FC<OrdersAnalyticsViewProps> = ({
             </h1>
             <p className="text-xs text-slate-500 dark:text-slate-400">
               {shop.name} · {ordersInRange.length} orders · {expensesInRange.length} expenses in{' '}
-              <span className="font-semibold text-slate-700 dark:text-slate-200">{periodLabel}</span>
+              <span className="font-semibold text-slate-700 dark:text-slate-200">{periodLabel}</span>{' '}
+              · Hours: {getBusinessDayWindowLabel(shop)}
             </p>
           </div>
 
@@ -414,6 +802,20 @@ export const OrdersAnalyticsView: React.FC<OrdersAnalyticsViewProps> = ({
                 </button>
               ))}
             </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                playPosBeep('tap');
+                setDayPreviewOpen((v) => !v);
+              }}
+              className={`h-10 px-4 rounded-full text-xs font-extrabold flex items-center gap-1.5 whitespace-nowrap ${
+                dayPreviewOpen ? 'btn-3d-amber' : 'btn-3d-surface'
+              }`}
+            >
+              <Eye className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+              <span>{dayPreviewOpen ? 'Hide Day Preview' : 'Day Preview'}</span>
+            </button>
 
             <button
               type="button"
@@ -519,6 +921,245 @@ export const OrdersAnalyticsView: React.FC<OrdersAnalyticsViewProps> = ({
           </div>
         )}
       </div>
+
+      {/* Single-Day Preview Inspector */}
+      {dayPreviewOpen && (
+        <section className="glass-bubble-panel rounded-[24px] p-4 space-y-4 border border-blue-200/80 dark:border-blue-800/70">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div className="text-xs font-extrabold uppercase tracking-wider text-blue-600 dark:text-blue-400 flex items-center gap-1.5">
+                <Eye className="h-4 w-4" />
+                <span>Single-Day Business Preview · {dayPreviewDate}</span>
+              </div>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                Shop Day Window: <strong className="font-mono">{getBusinessDayWindowLabel(shop)}</strong> · Overnight shifts stay grouped in the same 1 business day
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="flex items-center gap-1 p-1 bubble-dock rounded-full">
+                <button
+                  type="button"
+                  onClick={() => {
+                    playPosBeep('tap');
+                    setDayPreviewDate((d) => shiftBusinessDays(d, -1));
+                  }}
+                  aria-label="Previous business day"
+                  className="h-8 px-2.5 rounded-full btn-3d-surface text-[11px] font-bold flex items-center gap-1"
+                >
+                  <ChevronLeft className="h-3.5 w-3.5" />
+                  <span>Prev</span>
+                </button>
+                <input
+                  aria-label="Day preview date"
+                  type="date"
+                  max={todayStr}
+                  value={dayPreviewDate}
+                  onChange={(e) => {
+                    if (e.target.value) setDayPreviewDate(e.target.value);
+                  }}
+                  className="h-8 px-2.5 rounded-full border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono text-xs font-bold text-slate-900 dark:text-white"
+                />
+                <button
+                  type="button"
+                  disabled={dayPreviewDate >= todayStr}
+                  onClick={() => {
+                    playPosBeep('tap');
+                    setDayPreviewDate((d) => {
+                      const next = shiftBusinessDays(d, 1);
+                      return next > todayStr ? todayStr : next;
+                    });
+                  }}
+                  aria-label="Next business day"
+                  className="h-8 px-2.5 rounded-full btn-3d-surface text-[11px] font-bold flex items-center gap-1 disabled:opacity-45"
+                >
+                  <span>Next</span>
+                  <ChevronRight className="h-3.5 w-3.5" />
+                </button>
+                {dayPreviewDate !== todayStr && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      playPosBeep('tap');
+                      setDayPreviewDate(todayStr);
+                    }}
+                    className="h-8 px-3 rounded-full btn-3d-primary text-[11px] font-bold"
+                  >
+                    Today
+                  </button>
+                )}
+              </div>
+
+              <button
+                type="button"
+                onClick={handlePrintDayPreviewThermal}
+                className="h-9 px-3.5 rounded-full btn-3d-surface text-xs font-bold flex items-center gap-1.5 whitespace-nowrap"
+              >
+                <Printer className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+                <span>Print Day Thermal</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  playPosBeep('tap');
+                  setDateRange('custom');
+                  setCustomStartDate(dayPreviewDate);
+                  setCustomEndDate(dayPreviewDate);
+                  setA4InitialSheet('summary');
+                  setShowA4Modal(true);
+                }}
+                className="h-9 px-3.5 rounded-full btn-3d-primary text-xs font-bold flex items-center gap-1.5 whitespace-nowrap"
+              >
+                <FileSpreadsheet className="h-3.5 w-3.5" />
+                <span>A4 Day Sheet</span>
+              </button>
+            </div>
+          </div>
+
+          {dayPreviewFeedback && (
+            <div className="px-3.5 py-2 rounded-2xl bg-blue-50/90 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 text-xs font-semibold text-blue-800 dark:text-blue-200">
+              {dayPreviewFeedback}
+            </div>
+          )}
+
+          <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
+            {[
+              {
+                label: 'Day Revenue',
+                val: formatMoney(dayPreviewData.metrics.revenue, shop.currency),
+                delta: dayPreviewData.deltas.revenuePct,
+                sub: `Settled: ${dayPreviewData.metrics.ordersCount} · Voided: ${dayPreviewData.metrics.voidedCount}`,
+              },
+              {
+                label: 'Day Expenses',
+                val: formatMoney(dayPreviewData.metrics.expensesTotal, shop.currency),
+                delta: null,
+                sub:
+                  dayPreviewData.metrics.estimatedCogs > 0
+                    ? `COGS: ${formatMoney(dayPreviewData.metrics.estimatedCogs, shop.currency)}`
+                    : 'Direct shop expenses',
+              },
+              {
+                label: 'Day Net Profit',
+                val: formatMoney(dayPreviewData.metrics.netProfit, shop.currency),
+                delta: dayPreviewData.deltas.netProfitPct,
+                sub: `Avg Ticket: ${formatMoney(dayPreviewData.metrics.avgTicket, shop.currency)}`,
+              },
+              {
+                label: 'Delivery Summary',
+                val: `${dayPreviewData.delivery.totalOrders} ord`,
+                delta: null,
+                sub: `Fees: ${formatMoney(dayPreviewData.delivery.totalDeliveryFees, shop.currency)} · Sales: ${formatMoney(dayPreviewData.delivery.grossSales, shop.currency)}`,
+              },
+              {
+                label: 'Cash / Digital Split',
+                val: formatMoney(dayPreviewData.metrics.cashSales, shop.currency),
+                delta: null,
+                sub: `Digital: ${formatMoney(
+                  roundMoney(
+                    dayPreviewData.metrics.cardSales +
+                      dayPreviewData.metrics.bankSales +
+                      dayPreviewData.metrics.onlineSales
+                  ),
+                  shop.currency
+                )}`,
+              },
+            ].map((kpi) => (
+              <div
+                key={kpi.label}
+                className="rounded-2xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/75 dark:bg-slate-900/60 px-3.5 py-2.5"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                    {kpi.label}
+                  </span>
+                  {kpi.delta !== null && (
+                    <span
+                      className={`font-mono text-[10.5px] font-extrabold tabular-nums ${
+                        kpi.delta >= 0
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : 'text-rose-600 dark:text-rose-400'
+                      }`}
+                    >
+                      {kpi.delta >= 0 ? `+${kpi.delta}%` : `${kpi.delta}%`}
+                    </span>
+                  )}
+                </div>
+                <div className="mt-1 font-mono text-base font-extrabold text-slate-900 dark:text-white tabular-nums">
+                  {kpi.val}
+                </div>
+                <div className="mt-0.5 text-[10.5px] text-slate-500 dark:text-slate-400 truncate">
+                  {kpi.sub}
+                </div>
+              </div>
+            ))}
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 text-xs">
+            <div className="rounded-2xl border border-slate-200/80 dark:border-slate-800 bg-white/75 dark:bg-slate-950/45 p-3 space-y-2">
+              <div className="flex items-center justify-between font-bold text-slate-700 dark:text-slate-200">
+                <span>Top Items on {dayPreviewDate}</span>
+                <span className="font-mono text-[11px] text-slate-500">
+                  Peak:{' '}
+                  {dayPreviewData.metrics.peakHour.revenue > 0
+                    ? `${dayPreviewData.metrics.peakHour.label} (${formatMoney(dayPreviewData.metrics.peakHour.revenue, shop.currency)})`
+                    : '—'}
+                </span>
+              </div>
+              {dayPreviewData.topItems.length === 0 ? (
+                <div className="py-2 text-[11px] text-slate-400">No settled sales on this date.</div>
+              ) : (
+                <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                  {dayPreviewData.topItems.map((it) => (
+                    <div key={it.name} className="py-1.5 flex items-center justify-between gap-2">
+                      <span className="truncate font-semibold text-slate-800 dark:text-slate-200">
+                        {it.qty}× {it.name}
+                      </span>
+                      <span className="font-mono font-bold text-slate-900 dark:text-white tabular-nums shrink-0">
+                        {formatMoney(it.revenue, shop.currency)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="rounded-2xl border border-slate-200/80 dark:border-slate-800 bg-white/75 dark:bg-slate-950/45 p-3 space-y-2">
+              <div className="flex items-center justify-between font-bold text-slate-700 dark:text-slate-200">
+                <span>Delivery Boys on {dayPreviewDate}</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    playPosBeep('tap');
+                    setDateRange('custom');
+                    setCustomStartDate(dayPreviewDate);
+                    setCustomEndDate(dayPreviewDate);
+                  }}
+                  className="text-[11px] font-bold text-blue-600 dark:text-blue-400 hover:underline"
+                >
+                  Load Full Ledger for {dayPreviewDate}
+                </button>
+              </div>
+              {dayPreviewData.delivery.riders.length === 0 ? (
+                <div className="py-2 text-[11px] text-slate-400">No delivery dispatches on this date.</div>
+              ) : (
+                <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                  {dayPreviewData.delivery.riders.slice(0, 5).map((r) => (
+                    <div key={r.riderName} className="py-1.5 flex items-center justify-between gap-2">
+                      <span className="truncate font-semibold text-slate-800 dark:text-slate-200">
+                        {r.riderName} · <span className="font-mono">{r.totalDeliveries} ord</span>
+                      </span>
+                      <span className="font-mono text-[11px] font-bold text-slate-900 dark:text-white tabular-nums shrink-0">
+                        Fee {formatMoney(r.allDeliveryCharges, shop.currency)} · {formatMoney(r.totalSales, shop.currency)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </section>
+      )}
 
       {/* Today vs Yesterday Daily Executive Strip */}
       <section className="glass-bubble-panel rounded-[22px] p-4 space-y-3">
@@ -639,6 +1280,7 @@ export const OrdersAnalyticsView: React.FC<OrdersAnalyticsViewProps> = ({
           </div>
           <div className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
             {analytics.settledCount} paid · {analytics.voidedCount} voided
+            {analytics.refundedCount > 0 ? ` · ${analytics.refundedCount} refunded` : ''}
           </div>
         </div>
 
@@ -1095,6 +1737,602 @@ export const OrdersAnalyticsView: React.FC<OrdersAnalyticsViewProps> = ({
         </section>
       </div>
 
+      {/* Delivery & Delivery Boy Analytics + Multi-Printer Export */}
+      <section className="glass-bubble-panel rounded-[24px] p-4 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base font-extrabold text-slate-900 dark:text-white flex items-center gap-2">
+              <Bike className="h-4 w-4 text-blue-600 dark:text-blue-400" />
+              <span>Delivery &amp; Delivery Boy Analytics</span>
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Filter by rider, dispatch stage, COD state, or zone · {periodLabel}
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {hasActiveDeliveryFilters && (
+              <button
+                type="button"
+                onClick={() => {
+                  playPosBeep('tap');
+                  setRiderFilter('all');
+                  setDelivDispatchFilter('all');
+                  setDelivCodFilter('all');
+                  setDelivZoneFilter('all');
+                  setDelivSearch('');
+                }}
+                className="h-9 px-3 rounded-full btn-3d-amber text-xs font-bold flex items-center gap-1"
+              >
+                <X className="h-3.5 w-3.5" />
+                <span>Reset Delivery Filters</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() =>
+                handlePrintThermalDeliveryAnalytics(riderFilter !== 'all' ? riderFilter : undefined)
+              }
+              className="h-9 px-3.5 rounded-full btn-3d-primary text-xs font-bold flex items-center gap-1.5 whitespace-nowrap"
+            >
+              <Printer className="h-3.5 w-3.5" />
+              <span>
+                Print Thermal ({printers.customerPrinter.paperWidth})
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                playPosBeep('tap');
+                setA4InitialSheet('delivery');
+                setShowA4Modal(true);
+              }}
+              className="h-9 px-3.5 rounded-full btn-3d-surface text-xs font-bold flex items-center gap-1.5 whitespace-nowrap"
+            >
+              <FileSpreadsheet className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+              <span>A4 / Other Printer</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleExportDeliveryCsv}
+              className="h-9 px-3.5 rounded-full btn-3d-surface text-xs font-bold flex items-center gap-1.5 whitespace-nowrap"
+            >
+              <Download className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+              <span>Delivery CSV</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Dedicated Delivery Analytics Filter Strip */}
+        <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/75 dark:bg-slate-900/60 p-2.5">
+          <div className="flex items-center gap-1.5 text-[11px] font-bold text-slate-600 dark:text-slate-300 px-1.5">
+            <Filter className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+            <span>Filters:</span>
+          </div>
+
+          <div className="relative">
+            <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+            <input
+              type="search"
+              value={delivSearch}
+              onChange={(e) => setDelivSearch(e.target.value)}
+              placeholder="Order #, phone, address, rider..."
+              className="h-8 pl-8 pr-3 rounded-full border border-slate-300/80 dark:border-slate-700 bg-white dark:bg-slate-950 text-[11px] w-48 text-slate-900 dark:text-slate-100"
+            />
+          </div>
+
+          <select
+            aria-label="Delivery analytics rider filter"
+            value={riderFilter}
+            onChange={(e) => setRiderFilter(e.target.value)}
+            className="h-8 px-3 rounded-full border border-slate-300/80 dark:border-slate-700 bg-white dark:bg-slate-950 text-[11px] font-bold text-slate-800 dark:text-slate-100"
+          >
+            <option value="all">All Riders ({deliveryAnalytics.riders.length})</option>
+            {deliveryAnalytics.riders.map((r) => (
+              <option key={r.riderName} value={r.riderName}>
+                {r.riderName} ({r.totalDeliveries})
+              </option>
+            ))}
+          </select>
+
+          <select
+            aria-label="Delivery dispatch status filter"
+            value={delivDispatchFilter}
+            onChange={(e) =>
+              setDelivDispatchFilter(e.target.value as 'all' | DeliveryDispatchStatus)
+            }
+            className="h-8 px-3 rounded-full border border-slate-300/80 dark:border-slate-700 bg-white dark:bg-slate-950 text-[11px] font-bold text-slate-800 dark:text-slate-100"
+          >
+            <option value="all">All Dispatch Stages</option>
+            <option value="pending">Pending Dispatch</option>
+            <option value="out_for_delivery">Out for Delivery</option>
+            <option value="delivered">Delivered</option>
+          </select>
+
+          <select
+            aria-label="Delivery COD status filter"
+            value={delivCodFilter}
+            onChange={(e) =>
+              setDelivCodFilter(
+                e.target.value as 'all' | 'unsettled_cod' | 'settled_cod' | 'digital'
+              )
+            }
+            className="h-8 px-3 rounded-full border border-slate-300/80 dark:border-slate-700 bg-white dark:bg-slate-950 text-[11px] font-bold text-slate-800 dark:text-slate-100"
+          >
+            <option value="all">All COD &amp; Payments</option>
+            <option value="unsettled_cod">Unsettled COD Due</option>
+            <option value="settled_cod">Settled COD Handed Over</option>
+            <option value="digital">Digital / Prepaid</option>
+          </select>
+
+          {deliveryZones.length > 0 && (
+            <select
+              aria-label="Delivery zone filter"
+              value={delivZoneFilter}
+              onChange={(e) => setDelivZoneFilter(e.target.value)}
+              className="h-8 px-3 rounded-full border border-slate-300/80 dark:border-slate-700 bg-white dark:bg-slate-950 text-[11px] font-bold text-slate-800 dark:text-slate-100"
+            >
+              <option value="all">All Zones</option>
+              {deliveryZones.map((z) => (
+                <option key={z} value={z}>
+                  {z}
+                </option>
+              ))}
+            </select>
+          )}
+        </div>
+
+        {deliveryFeedback && (
+          <div className="px-3.5 py-2 rounded-2xl bg-blue-50/90 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 text-xs font-semibold text-blue-800 dark:text-blue-200">
+            {deliveryFeedback}
+          </div>
+        )}
+
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          {[
+            {
+              label: 'Delivery Orders',
+              val: String(filteredDeliveryAnalytics.totalOrders),
+              sub: `${filteredDeliveryAnalytics.settledCount} settled · ${filteredDeliveryAnalytics.activeCount} active`,
+            },
+            {
+              label: 'Delivery Sales',
+              val: formatMoney(filteredDeliveryAnalytics.grossSales, shop.currency),
+              sub: `Avg Bill: ${formatMoney(filteredDeliveryAnalytics.avgTicket, shop.currency)}`,
+            },
+            {
+              label: 'Delivery Charges',
+              val: formatMoney(filteredDeliveryAnalytics.totalDeliveryFees, shop.currency),
+              sub: `Incl. active: ${formatMoney(filteredDeliveryAnalytics.allDeliveryFees, shop.currency)}`,
+            },
+            {
+              label: 'COD Cash / Digital',
+              val: formatMoney(filteredDeliveryAnalytics.cashCollected, shop.currency),
+              sub: `Digital: ${formatMoney(filteredDeliveryAnalytics.digitalCollected, shop.currency)}${
+                filteredDeliveryAnalytics.pendingCodTotal > 0
+                  ? ` · Due: ${formatMoney(filteredDeliveryAnalytics.pendingCodTotal, shop.currency)}`
+                  : ''
+              }`,
+            },
+          ].map((kpi) => (
+            <div
+              key={kpi.label}
+              className="rounded-2xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/75 dark:bg-slate-900/60 px-3.5 py-2.5"
+            >
+              <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                {kpi.label}
+              </div>
+              <div className="mt-1 font-mono text-lg font-extrabold text-slate-900 dark:text-white tabular-nums">
+                {kpi.val}
+              </div>
+              <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                {kpi.sub}
+              </div>
+            </div>
+          ))}
+        </div>
+
+        {/* Delivery Boys Leaderboard */}
+        <div className="rounded-2xl border border-slate-200/80 dark:border-slate-800 overflow-hidden bg-white/70 dark:bg-slate-950/50">
+          <div className="px-3.5 py-2.5 border-b border-slate-200/80 dark:border-slate-800 flex items-center justify-between text-xs font-bold text-slate-700 dark:text-slate-200">
+            <span>Delivery Boys Performance ({filteredDeliveryAnalytics.riders.length})</span>
+            <span className="text-[11px] font-normal text-slate-500 dark:text-slate-400">
+              Tap Orders to expand individual drops or Print Manifest
+            </span>
+          </div>
+          {riderBanner && (
+            <div className="mx-4 mt-3 rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50/90 dark:bg-emerald-950/50 px-3 py-2 flex items-center justify-between text-xs font-bold text-emerald-800 dark:text-emerald-200">
+              <span>{riderBanner}</span>
+              <button
+                type="button"
+                onClick={() => setRiderBanner('')}
+                className="text-emerald-600 dark:text-emerald-300 underline"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+          {filteredDeliveryAnalytics.riders.length === 0 ? (
+            <div className="py-6 text-center text-xs text-slate-400">
+              {hasActiveDeliveryFilters
+                ? 'No delivery orders match the active delivery filters.'
+                : `No delivery orders recorded in ${periodLabel}.`}
+            </div>
+          ) : (
+            <div className="overflow-x-auto pos-scroll">
+              <table className="w-full min-w-[780px] text-left border-collapse text-xs">
+                <thead className="bg-slate-50/90 dark:bg-slate-900/90 border-b border-slate-200 dark:border-slate-800 text-[11px] font-bold text-slate-500 dark:text-slate-400">
+                  <tr>
+                    <th className="py-2.5 px-3.5">Delivery Boy &amp; Contact</th>
+                    <th className="py-2.5 px-3.5">Order Numbers</th>
+                    <th className="py-2.5 px-3.5 text-right">Deliveries</th>
+                    <th className="py-2.5 px-3.5 text-center">Pend / Out / Done</th>
+                    <th className="py-2.5 px-3.5 text-right">Deliv Charges</th>
+                    <th className="py-2.5 px-3.5 text-right">Cash (COD)</th>
+                    <th className="py-2.5 px-3.5 text-right">Unsettled COD</th>
+                    <th className="py-2.5 px-3.5 text-right">Total Sales</th>
+                    <th className="py-2.5 px-3.5 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                  {filteredDeliveryAnalytics.riders.map((r) => {
+                    const selected = riderFilter === r.riderName;
+                    const isExpanded = expandedRider === r.riderName;
+                    const riderOrders = filteredDeliveryOrders.filter(
+                      (o) =>
+                        o.status !== 'voided' &&
+                        o.status !== 'refunded' &&
+                        ((o.deliveryInfo?.riderName || '').trim() || 'Unassigned') === r.riderName
+                    );
+                    const riderProfile = (shop.deliveryRiderDirectory || []).find(
+                      (p) => p.name.toLowerCase() === r.riderName.toLowerCase()
+                    );
+                    const phoneDisplay = r.riderPhone || riderProfile?.phone || '';
+                    const waDigits = phoneDisplay.replace(/\D/g, '');
+                    const commissionPerOrder = riderProfile?.commissionPerDelivery || 0;
+                    const estimatedCommission = roundMoney(r.totalDeliveries * commissionPerOrder);
+                    return (
+                      <React.Fragment key={r.riderName}>
+                        <tr
+                          onClick={() => {
+                            playPosBeep('tap');
+                            setRiderFilter((prev) => (prev === r.riderName ? 'all' : r.riderName));
+                          }}
+                          className={`cursor-pointer transition-colors ${
+                            selected
+                              ? 'bg-blue-50/90 dark:bg-blue-950/40'
+                              : 'hover:bg-slate-50/80 dark:hover:bg-slate-900/40'
+                          }`}
+                        >
+                          <td className="py-2.5 px-3.5">
+                            <div className="font-bold text-slate-900 dark:text-white">{r.riderName}</div>
+                            <div
+                              className="flex flex-wrap items-center gap-2 mt-0.5 text-[10px]"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              {phoneDisplay ? (
+                                <>
+                                  <a
+                                    href={`tel:${phoneDisplay}`}
+                                    className="inline-flex items-center gap-0.5 font-mono text-blue-600 dark:text-blue-400 hover:underline"
+                                  >
+                                    <Phone className="h-2.5 w-2.5" />
+                                    {phoneDisplay}
+                                  </a>
+                                  {waDigits.length >= 7 && (
+                                    <a
+                                      href={`https://wa.me/${waDigits}`}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="inline-flex items-center gap-0.5 font-semibold text-emerald-600 dark:text-emerald-400 hover:underline"
+                                    >
+                                      <MessageCircle className="h-2.5 w-2.5" />
+                                      WhatsApp
+                                    </a>
+                                  )}
+                                </>
+                              ) : (
+                                <span className="text-slate-400">No phone saved</span>
+                              )}
+                              {commissionPerOrder > 0 && (
+                                <span className="font-mono text-amber-700 dark:text-amber-300">
+                                  · Comm {formatMoney(estimatedCommission, shop.currency)}
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                          <td
+                            className="py-2.5 px-3.5 font-mono text-[10.5px] text-slate-700 dark:text-slate-300 max-w-[220px]"
+                            title={r.orderNumbers.join(', ')}
+                          >
+                            {r.orderNumbers.length > 0 ? (
+                              <div className="flex flex-wrap gap-1">
+                                {r.orderNumbers.slice(0, 6).map((ordNo) => (
+                                  <span
+                                    key={ordNo}
+                                    className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 whitespace-nowrap"
+                                  >
+                                    {ordNo}
+                                  </span>
+                                ))}
+                                {r.orderNumbers.length > 6 && (
+                                  <span className="text-slate-500 font-bold">
+                                    +{r.orderNumbers.length - 6} more
+                                  </span>
+                                )}
+                              </div>
+                            ) : (
+                              <span className="text-slate-400">—</span>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3.5 text-right font-mono font-extrabold text-blue-600 dark:text-blue-400 tabular-nums">
+                            {r.totalDeliveries}
+                          </td>
+                          <td className="py-2.5 px-3.5 text-center font-mono text-[11px] text-slate-600 dark:text-slate-300 tabular-nums">
+                            {r.pendingCount} / {r.outForDeliveryCount} / {r.deliveredCount}
+                          </td>
+                          <td className="py-2.5 px-3.5 text-right font-mono font-semibold text-slate-800 dark:text-slate-200 tabular-nums">
+                            {formatMoney(r.totalDeliveryCharges, shop.currency)}
+                          </td>
+                          <td className="py-2.5 px-3.5 text-right font-mono text-emerald-700 dark:text-emerald-400 tabular-nums">
+                            {formatMoney(r.cashCollected, shop.currency)}
+                          </td>
+                          <td className="py-2.5 px-3.5 text-right font-mono font-bold tabular-nums">
+                            {r.unsettledCodTotal > 0 ? (
+                              <span className="text-amber-600 dark:text-amber-400">
+                                {formatMoney(r.unsettledCodTotal, shop.currency)} ({r.unsettledCodCount})
+                              </span>
+                            ) : (
+                              <span className="text-emerald-600 dark:text-emerald-400">Settled</span>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3.5 text-right font-mono font-bold text-slate-900 dark:text-white tabular-nums">
+                            {formatMoney(r.totalSales, shop.currency)}
+                          </td>
+                          <td className="py-2.5 px-3.5 text-right" onClick={(e) => e.stopPropagation()}>
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  playPosBeep('tap');
+                                  setExpandedRider((prev) =>
+                                    prev === r.riderName ? null : r.riderName
+                                  );
+                                }}
+                                className="h-7 px-2.5 rounded-full btn-3d-surface text-[11px] font-bold inline-flex items-center gap-1 whitespace-nowrap"
+                              >
+                                {isExpanded ? (
+                                  <ChevronUp className="h-3 w-3" />
+                                ) : (
+                                  <ChevronDown className="h-3 w-3" />
+                                )}
+                                <span>Orders ({riderOrders.length})</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handlePrintRiderManifest(r)}
+                                className="h-7 px-2.5 rounded-full btn-3d-surface text-[11px] font-bold inline-flex items-center gap-1 whitespace-nowrap"
+                                title="Print thermal Rider Dispatch Manifest"
+                              >
+                                <Printer className="h-3 w-3 text-blue-600 dark:text-blue-400" />
+                                <span>Manifest</span>
+                              </button>
+                              {onSettleRiderCod && r.unsettledCodTotal > 0 && r.riderName !== 'Unassigned' && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const res = onSettleRiderCod(r.riderName);
+                                    if (!res.ok) {
+                                      playPosBeep('error');
+                                      setRiderBanner(res.message);
+                                      return;
+                                    }
+                                    playPosBeep('settle');
+                                    setRiderBanner(res.message);
+                                    const cols = printers.customerPrinter.paperWidth === '58mm' ? 32 : 42;
+                                    const slip = formatDeliveryRiderSettlementSlipText(
+                                      shop,
+                                      { ...r, riderPhone: phoneDisplay || r.riderPhone },
+                                      currentUser.name,
+                                      res.totalAmount,
+                                      res.count,
+                                      cols
+                                    );
+                                    if (shouldRelayToCounter && onEnqueueRemotePrint) {
+                                      void onEnqueueRemotePrint({
+                                        jobType: 'delivery_slip',
+                                        targetPrinter: 'customer',
+                                        textPayload: slip,
+                                      });
+                                    } else {
+                                      void dispatchThermalPrintJob(
+                                        printers.customerPrinter,
+                                        'rider_cod_settlement',
+                                        slip
+                                      );
+                                    }
+                                  }}
+                                  className="h-7 px-2.5 rounded-full btn-3d-emerald text-[11px] font-bold inline-flex items-center gap-1 whitespace-nowrap"
+                                  title="Mark rider's COD orders as settled & print thermal handover slip"
+                                >
+                                  <CheckCircle2 className="h-3 w-3" />
+                                  <span>Settle COD</span>
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => handlePrintThermalDeliveryAnalytics(r.riderName)}
+                                className="h-7 px-2.5 rounded-full btn-3d-surface text-[11px] font-bold inline-flex items-center gap-1"
+                              >
+                                <Printer className="h-3 w-3 text-blue-600 dark:text-blue-400" />
+                                <span>Print</span>
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                        {isExpanded && (
+                          <tr className="bg-slate-50/90 dark:bg-slate-900/70">
+                            <td colSpan={9} className="px-4 py-3">
+                              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950/70 overflow-hidden">
+                                <div className="px-3 py-2 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-[11px] font-bold text-slate-700 dark:text-slate-200">
+                                  <span>
+                                    {r.riderName} · Assigned Delivery Orders ({riderOrders.length})
+                                  </span>
+                                  <span className="font-mono text-slate-500">
+                                    Click status chip to advance Pending → Out → Delivered
+                                  </span>
+                                </div>
+                                <div className="overflow-x-auto pos-scroll">
+                                  <table className="w-full text-left border-collapse text-[11px]">
+                                    <thead className="bg-slate-50 dark:bg-slate-900 text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800">
+                                      <tr>
+                                        <th className="py-2 px-3">Order &amp; Time</th>
+                                        <th className="py-2 px-3">Customer &amp; Phone</th>
+                                        <th className="py-2 px-3">Zone / Address</th>
+                                        <th className="py-2 px-3 text-right">Fee</th>
+                                        <th className="py-2 px-3 text-right">Total</th>
+                                        <th className="py-2 px-3">Dispatch / COD</th>
+                                        <th className="py-2 px-3 text-right">Slip</th>
+                                      </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                                      {riderOrders.map((ord) => {
+                                        const st: DeliveryDispatchStatus =
+                                          ord.deliveryInfo?.dispatchStatus ||
+                                          (ord.status === 'settled' ? 'delivered' : 'pending');
+                                        const custPhone =
+                                          ord.deliveryInfo?.phone || ord.customerPhone || '';
+                                        const custName =
+                                          ord.deliveryInfo?.customerName ||
+                                          ord.customerName ||
+                                          'Walk-in / Phone';
+                                        return (
+                                          <tr key={ord.id}>
+                                            <td className="py-2 px-3 whitespace-nowrap font-mono">
+                                              <div className="font-bold text-slate-900 dark:text-white">
+                                                {ord.orderNumber} #{String(ord.tokenNumber).padStart(3, '0')}
+                                              </div>
+                                              <div className="text-[10px] text-slate-500">
+                                                {new Date(ord.settledAt || ord.createdAt).toLocaleTimeString([], {
+                                                  hour: '2-digit',
+                                                  minute: '2-digit',
+                                                })}
+                                              </div>
+                                            </td>
+                                            <td className="py-2 px-3">
+                                              <div className="font-semibold text-slate-800 dark:text-slate-200">
+                                                {custName}
+                                              </div>
+                                              {custPhone && (
+                                                <a
+                                                  href={`tel:${custPhone}`}
+                                                  className="font-mono text-[10px] text-blue-600 dark:text-blue-400 hover:underline"
+                                                >
+                                                  {custPhone}
+                                                </a>
+                                              )}
+                                            </td>
+                                            <td className="py-2 px-3 max-w-[220px] truncate text-slate-600 dark:text-slate-300">
+                                              {[ord.deliveryInfo?.zone, ord.deliveryInfo?.address]
+                                                .filter(Boolean)
+                                                .join(' · ') || '—'}
+                                            </td>
+                                            <td className="py-2 px-3 text-right font-mono tabular-nums">
+                                              {formatMoney(ord.deliveryFeeAmount || 0, shop.currency)}
+                                            </td>
+                                            <td className="py-2 px-3 text-right font-mono font-bold tabular-nums text-slate-900 dark:text-white">
+                                              {formatMoney(ord.grandTotal, shop.currency)}
+                                            </td>
+                                            <td className="py-2 px-3 whitespace-nowrap">
+                                              <div className="flex items-center gap-1.5">
+                                                {onUpdateDeliveryInfo ? (
+                                                  <button
+                                                    type="button"
+                                                    onClick={() => {
+                                                      const next: DeliveryDispatchStatus =
+                                                        st === 'pending'
+                                                          ? 'out_for_delivery'
+                                                          : st === 'out_for_delivery'
+                                                          ? 'delivered'
+                                                          : 'pending';
+                                                      playPosBeep('tap');
+                                                      onUpdateDeliveryInfo(ord.id, {
+                                                        dispatchStatus: next,
+                                                      });
+                                                    }}
+                                                    className="px-2 py-0.5 rounded border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/60 font-bold uppercase text-[9.5px] text-blue-700 dark:text-blue-300"
+                                                  >
+                                                    {st.replace(/_/g, ' ')}
+                                                  </button>
+                                                ) : (
+                                                  <span className="uppercase font-bold text-[10px]">
+                                                    {st.replace(/_/g, ' ')}
+                                                  </span>
+                                                )}
+                                                <span
+                                                  className={`text-[10px] font-mono ${
+                                                    ord.deliveryInfo?.codSettled
+                                                      ? 'text-emerald-600 dark:text-emerald-400'
+                                                      : 'text-amber-600 dark:text-amber-400'
+                                                  }`}
+                                                >
+                                                  {ord.deliveryInfo?.codSettled ? 'COD Paid' : 'COD Due'}
+                                                </span>
+                                              </div>
+                                            </td>
+                                            <td className="py-2 px-3 text-right whitespace-nowrap">
+                                              <button
+                                                type="button"
+                                                onClick={() => {
+                                                  const cols =
+                                                    printers.customerPrinter.paperWidth === '58mm'
+                                                      ? 32
+                                                      : 42;
+                                                  const slip = formatDeliveryDispatchSlipText(
+                                                    ord,
+                                                    shop,
+                                                    cols
+                                                  );
+                                                  if (shouldRelayToCounter && onEnqueueRemotePrint) {
+                                                    void onEnqueueRemotePrint({
+                                                      jobType: 'delivery_slip',
+                                                      targetPrinter: 'customer',
+                                                      order: ord,
+                                                      textPayload: slip,
+                                                    });
+                                                  } else {
+                                                    void dispatchThermalPrintJob(
+                                                      printers.customerPrinter,
+                                                      'delivery_slip',
+                                                      slip
+                                                    );
+                                                  }
+                                                }}
+                                                className="h-6 px-2.5 rounded-full btn-3d-surface text-[10px] font-bold"
+                                              >
+                                                Slip
+                                              </button>
+                                            </td>
+                                          </tr>
+                                        );
+                                      })}
+                                    </tbody>
+                                  </table>
+                                </div>
+                              </div>
+                            </td>
+                          </tr>
+                        )}
+                      </React.Fragment>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      </section>
+
       {/* Orders Ledger */}
       <section className="glass-bubble-panel rounded-[24px] overflow-hidden flex flex-col">
         <div className="p-4 border-b border-slate-200/70 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
@@ -1114,13 +2352,13 @@ export const OrdersAnalyticsView: React.FC<OrdersAnalyticsViewProps> = ({
                 type="search"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search order, token, guest..."
+                placeholder="Search order, token, guest, rider..."
                 className="h-10 pl-10 pr-4 rounded-full border border-slate-300/80 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs w-60 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
               />
             </div>
 
             <div className="flex items-center gap-1 p-1 bubble-dock rounded-full">
-              {(['all', 'settled', 'open', 'held', 'voided'] as const).map((st) => (
+              {(['all', 'settled', 'open', 'held', 'voided', 'refunded'] as const).map((st) => (
                 <button
                   key={st}
                   type="button"
@@ -1151,6 +2389,22 @@ export const OrdersAnalyticsView: React.FC<OrdersAnalyticsViewProps> = ({
               <option value="delivery">Delivery</option>
             </select>
 
+            {deliveryAnalytics.riders.length > 0 && (
+              <select
+                aria-label="Filter by delivery boy"
+                value={riderFilter}
+                onChange={(e) => setRiderFilter(e.target.value)}
+                className="h-10 px-3.5 rounded-full border border-slate-300/80 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold text-slate-800 dark:text-slate-200"
+              >
+                <option value="all">All Riders</option>
+                {deliveryAnalytics.riders.map((r) => (
+                  <option key={r.riderName} value={r.riderName}>
+                    {r.riderName} ({r.totalDeliveries})
+                  </option>
+                ))}
+              </select>
+            )}
+
             <select
               aria-label="Filter payment method"
               value={paymentFilter}
@@ -1177,8 +2431,14 @@ export const OrdersAnalyticsView: React.FC<OrdersAnalyticsViewProps> = ({
           </div>
         </div>
 
+        {refundFeedback && (
+          <div className="px-4 py-2 bg-emerald-50/90 dark:bg-emerald-950/60 border-b border-emerald-200 dark:border-emerald-800 text-xs font-semibold text-emerald-800 dark:text-emerald-300">
+            {refundFeedback}
+          </div>
+        )}
+
         <div className="overflow-x-auto pos-scroll">
-          <table className="w-full text-left border-collapse text-xs">
+          <table className="w-full min-w-[680px] text-left border-collapse text-xs">
             <thead className="bg-slate-50/95 dark:bg-slate-900/95 backdrop-blur-md border-b border-slate-200 dark:border-slate-800 text-[11px] font-bold text-slate-500 dark:text-slate-400">
               <tr>
                 <th className="py-3 px-4">Order &amp; Token</th>
@@ -1202,6 +2462,8 @@ export const OrdersAnalyticsView: React.FC<OrdersAnalyticsViewProps> = ({
                   const statusBadge =
                     ord.status === 'settled'
                       ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                      : ord.status === 'refunded'
+                      ? 'bg-violet-50 dark:bg-violet-950/60 text-violet-700 dark:text-violet-300 border-violet-200 dark:border-violet-800'
                       : ord.status === 'open'
                       ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border-blue-200 dark:border-blue-800'
                       : ord.status === 'held'
@@ -1235,6 +2497,36 @@ export const OrdersAnalyticsView: React.FC<OrdersAnalyticsViewProps> = ({
                         <div className="text-[11px] text-slate-500 dark:text-slate-400">
                           {ord.customerName || ord.deliveryInfo?.customerName || `Staff: ${ord.createdByName}`}
                         </div>
+                        {ord.orderType === 'delivery' && (
+                          <div className="text-[10.5px] text-blue-700 dark:text-blue-300 flex flex-wrap items-center gap-1.5 mt-0.5">
+                            <span>Rider: {ord.deliveryInfo?.riderName || 'Unassigned'}</span>
+                            {(ord.deliveryFeeAmount || 0) > 0 && (
+                              <span>· Fee: {formatMoney(ord.deliveryFeeAmount || 0, shop.currency)}</span>
+                            )}
+                            {onUpdateDeliveryInfo && ord.status !== 'voided' && ord.status !== 'refunded' && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const cur: DeliveryDispatchStatus =
+                                    ord.deliveryInfo?.dispatchStatus ||
+                                    (ord.status === 'settled' ? 'delivered' : 'pending');
+                                  const next: DeliveryDispatchStatus =
+                                    cur === 'pending'
+                                      ? 'out_for_delivery'
+                                      : cur === 'out_for_delivery'
+                                      ? 'delivered'
+                                      : 'pending';
+                                  playPosBeep('tap');
+                                  onUpdateDeliveryInfo(ord.id, { dispatchStatus: next });
+                                }}
+                                title="Cycle delivery dispatch status"
+                                className="px-1.5 py-0.5 rounded border border-blue-200 dark:border-blue-800 bg-blue-50/80 dark:bg-blue-950/60 font-bold uppercase text-[9.5px]"
+                              >
+                                {(ord.deliveryInfo?.dispatchStatus || (ord.status === 'settled' ? 'delivered' : 'pending')).replace(/_/g, ' ')}
+                              </button>
+                            )}
+                          </div>
+                        )}
                       </td>
                       <td className="py-3 px-4 max-w-[240px]">
                         <div className="truncate text-slate-700 dark:text-slate-300">
@@ -1245,13 +2537,18 @@ export const OrdersAnalyticsView: React.FC<OrdersAnalyticsViewProps> = ({
                             Note: {ord.orderNote}
                           </div>
                         )}
+                        {ord.refund && (
+                          <div className="text-[10px] text-violet-700 dark:text-violet-300 truncate">
+                            Refunded via {ord.refund.method.toUpperCase()}: {ord.refund.reason}
+                          </div>
+                        )}
                       </td>
                       <td className="py-3 px-4 font-mono text-[11px] text-slate-600 dark:text-slate-300 whitespace-nowrap">
                         {ord.payments.length > 0
                           ? ord.payments.map((p) => p.method.toUpperCase()).join(' + ')
                           : 'Unpaid / Open'}
                       </td>
-                      <td className="py-3 px-4 text-right font-mono font-bold text-slate-900 dark:text-white whitespace-nowrap">
+                      <td className="py-3 px-4 text-right font-mono font-bold text-slate-900 dark:text-white whitespace-nowrap tabular-nums">
                         {formatMoney(ord.grandTotal, shop.currency)}
                       </td>
                       <td className="py-3 px-4 whitespace-nowrap">
@@ -1263,6 +2560,51 @@ export const OrdersAnalyticsView: React.FC<OrdersAnalyticsViewProps> = ({
                       </td>
                       <td className="py-3 px-4 text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-1.5">
+                          {ord.orderType === 'delivery' && (
+                            <button
+                              type="button"
+                              title="Print Rider Dispatch Slip"
+                              onClick={() => {
+                                const resolvedCols =
+                                  printers.customerPrinter.paperWidth === '58mm' ? 32 : 42;
+                                const slipText = formatDeliveryDispatchSlipText(
+                                  ord,
+                                  shop,
+                                  resolvedCols
+                                );
+                                if (shouldRelayToCounter && onEnqueueRemotePrint) {
+                                  void onEnqueueRemotePrint({
+                                    jobType: 'delivery_slip',
+                                    targetPrinter: 'customer',
+                                    order: ord,
+                                    textPayload: slipText,
+                                  }).then((res) => {
+                                    if (!res.ok) playPosBeep('error');
+                                    setDeliveryFeedback(res.message);
+                                    setTimeout(() => setDeliveryFeedback(''), 4000);
+                                  });
+                                } else {
+                                  void dispatchThermalPrintJob(
+                                    printers.customerPrinter,
+                                    'delivery_slip',
+                                    slipText
+                                  ).then((res) => {
+                                    if (!res.ok) playPosBeep('error');
+                                    setDeliveryFeedback(
+                                      res.ok
+                                        ? `Printed Rider Dispatch Slip for ${ord.orderNumber}`
+                                        : `Dispatch slip print failed: ${res.message}`
+                                    );
+                                    setTimeout(() => setDeliveryFeedback(''), 4000);
+                                  });
+                                }
+                              }}
+                              className="h-8 px-3 rounded-full btn-3d-surface text-[11px] font-bold inline-flex items-center gap-1"
+                            >
+                              <Bike className="h-3 w-3 text-blue-600 dark:text-blue-400" />
+                              <span>Slip</span>
+                            </button>
+                          )}
                           {onReorderOrder && ord.items.length > 0 && (
                             <button
                               type="button"
@@ -1288,7 +2630,24 @@ export const OrdersAnalyticsView: React.FC<OrdersAnalyticsViewProps> = ({
                             <Printer className="h-3 w-3 text-blue-600 dark:text-blue-400" />
                             <span>Reprint</span>
                           </button>
-                          {canVoid && ord.status !== 'voided' && (
+                          {canVoid && ord.status === 'settled' && onRefundOrder && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                playPosBeep('tap');
+                                setRefundTarget(ord);
+                                setRefundReason('');
+                                setRefundMethod(ord.payments[0]?.method || 'cash');
+                                setRefundRestock(true);
+                                setRefundError('');
+                              }}
+                              className="h-8 px-3 rounded-full btn-3d-emerald text-[11px] font-bold inline-flex items-center gap-1"
+                            >
+                              <Undo2 className="h-3 w-3" />
+                              <span>Refund</span>
+                            </button>
+                          )}
+                          {canVoid && ord.status !== 'voided' && ord.status !== 'refunded' && (
                             <button
                               type="button"
                               onClick={() => {
@@ -1323,7 +2682,11 @@ export const OrdersAnalyticsView: React.FC<OrdersAnalyticsViewProps> = ({
           categories={categories}
           menuItems={menuItems}
           periodLabel={periodLabel}
-          onClose={() => setShowA4Modal(false)}
+          initialSheet={a4InitialSheet}
+          onClose={() => {
+            setShowA4Modal(false);
+            setA4InitialSheet('summary');
+          }}
         />
       )}
 
@@ -1335,6 +2698,9 @@ export const OrdersAnalyticsView: React.FC<OrdersAnalyticsViewProps> = ({
           shop={shop}
           printers={printers}
           cashierName={reprintTarget.order.settledByName || reprintTarget.order.createdByName}
+          printStation={printStation}
+          canRelayPrints={canRelayPrints}
+          onSendRemotePrint={onEnqueueRemotePrint}
           onClose={() => setReprintTarget(null)}
         />
       )}
@@ -1398,6 +2764,129 @@ export const OrdersAnalyticsView: React.FC<OrdersAnalyticsViewProps> = ({
               </button>
               <button type="submit" className="h-10 px-4 rounded-full btn-3d-rose text-xs font-bold">
                 Confirm Void
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Refund / Return Order Modal */}
+      {refundTarget && onRefundOrder && (
+        <div className="fixed inset-0 z-50 bg-slate-900/55 backdrop-blur-md flex items-center justify-center p-4">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              setRefundError('');
+              if (!refundReason.trim()) {
+                setRefundError('Please enter a reason for this refund.');
+                return;
+              }
+              const res = onRefundOrder(refundTarget.id, {
+                reason: refundReason.trim(),
+                method: refundMethod,
+                restock: refundRestock,
+              });
+              if (!res.ok) {
+                playPosBeep('error');
+                setRefundError(res.message);
+                return;
+              }
+              playPosBeep('settle');
+              setRefundFeedback(res.message);
+              setTimeout(() => setRefundFeedback(''), 3500);
+              setRefundTarget(null);
+            }}
+            className="glass-bubble-panel rounded-[28px] w-full max-w-md p-5 shadow-2xl space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2 text-emerald-700 dark:text-emerald-400">
+                <Undo2 className="h-5 w-5" />
+                <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                  Refund Order {refundTarget.orderNumber}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRefundTarget(null)}
+                className="h-8 w-8 rounded-full btn-3d-surface flex items-center justify-center"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="rounded-2xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-900/70 p-3 flex items-center justify-between text-xs">
+              <span className="text-slate-600 dark:text-slate-400">Refund Amount</span>
+              <span className="font-mono text-base font-extrabold text-slate-900 dark:text-white tabular-nums">
+                {formatMoney(refundTarget.grandTotal, shop.currency)}
+              </span>
+            </div>
+
+            <div>
+              <label
+                htmlFor="refund-reason-input"
+                className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1"
+              >
+                Refund Reason *
+              </label>
+              <input
+                id="refund-reason-input"
+                type="text"
+                required
+                placeholder="e.g. Wrong item delivered, customer return"
+                value={refundReason}
+                onChange={(e) => setRefundReason(e.target.value)}
+                className="w-full h-11 rounded-2xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 text-sm text-slate-900 dark:text-white"
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor="refund-method-select"
+                className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1"
+              >
+                Refund Via
+              </label>
+              <select
+                id="refund-method-select"
+                value={refundMethod}
+                onChange={(e) => setRefundMethod(e.target.value as PaymentMethod)}
+                className="w-full h-11 rounded-2xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 text-sm font-semibold text-slate-900 dark:text-white"
+              >
+                <option value="cash">Cash Drawer</option>
+                <option value="card">Card / POS</option>
+                <option value="raast">Raast QR</option>
+                <option value="jazzcash">JazzCash</option>
+                <option value="easypaisa">EasyPaisa</option>
+                <option value="bank">Bank Transfer</option>
+              </select>
+            </div>
+
+            <label className="flex items-center gap-2.5 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={refundRestock}
+                onChange={(e) => setRefundRestock(e.target.checked)}
+                className="h-4 w-4 rounded accent-emerald-600"
+              />
+              <span>Return items to inventory stock</span>
+            </label>
+
+            {refundError && (
+              <div className="rounded-xl border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/60 px-3 py-2 text-xs font-medium text-rose-700 dark:text-rose-300">
+                {refundError}
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setRefundTarget(null)}
+                className="h-10 px-4 rounded-full btn-3d-surface text-xs font-bold"
+              >
+                Cancel
+              </button>
+              <button type="submit" className="h-10 px-5 rounded-full btn-3d-emerald text-xs font-bold">
+                Confirm Refund
               </button>
             </div>
           </form>

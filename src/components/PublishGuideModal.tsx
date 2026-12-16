@@ -26,6 +26,7 @@ import { usePWAInstall } from '../hooks/usePWAInstall';
 
 interface PublishGuideModalProps {
   shop: ShopConfig;
+  isProvider?: boolean;
   onOpenWebsiteSetup: () => void;
   onOpenStorefront: () => void;
   onClose: () => void;
@@ -42,6 +43,7 @@ const SOUND_TESTS: Array<{ id: PosSoundKind; label: string }> = [
 
 export const PublishGuideModal: React.FC<PublishGuideModalProps> = ({
   shop,
+  isProvider = false,
   onOpenWebsiteSetup,
   onOpenStorefront,
   onClose,
@@ -62,7 +64,8 @@ export const PublishGuideModal: React.FC<PublishGuideModalProps> = ({
     setTimeout(() => setCopiedId(''), 2000);
   };
 
-  const apkBuildCmd = 'npm run android:sync && cd android && ./gradlew assembleDebug';
+  const apkBuildCmd =
+    'npm run build && npm run android:sync && cd android && ./gradlew assembleRelease';
   const cloudflareCmd = 'npm run build && npx wrangler pages deploy dist --project-name=trivox-pos';
 
   return (
@@ -102,7 +105,9 @@ export const PublishGuideModal: React.FC<PublishGuideModalProps> = ({
           {[
             { id: 'apk' as const, label: 'Android & BlissOS APK', Icon: Smartphone },
             { id: 'publish' as const, label: 'Publish POS Online', Icon: Cloud },
-            { id: 'website' as const, label: 'Shop Website & Domain', Icon: Globe },
+            ...(isProvider
+              ? [{ id: 'website' as const, label: 'Shop Website & Domain', Icon: Globe }]
+              : []),
             { id: 'audio' as const, label: 'Sound & Effects', Icon: Volume2 },
           ].map(({ id, label, Icon }) => (
             <button
@@ -127,45 +132,39 @@ export const PublishGuideModal: React.FC<PublishGuideModalProps> = ({
             <div className="space-y-4">
               <div className="rounded-2xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50/75 dark:bg-emerald-950/35 p-4 space-y-2">
                 <div className="text-sm font-extrabold text-emerald-900 dark:text-emerald-200">
-                  Universal Android, BlissOS &amp; PrimeOS APK Ready
+                  Signed Universal Android, BlissOS &amp; PrimeOS APK Ready
                 </div>
                 <p className="text-slate-700 dark:text-slate-300 leading-relaxed">
                   The Android Capacitor project in this workspace is configured for{' '}
-                  <strong>ARM64, ARMv7, x86, and x86_64</strong> (so the same APK runs on Android phones, POS tablets, BlissOS, and PrimeOS). Because this cloud preview container does not include Android SDK/Java, compile the final <code className="font-mono">.apk</code> file using either GitHub Actions (cloud, zero install) or your PC:
+                  <strong>ARM64, ARMv7, x86, and x86_64</strong> with v1+v2+v3 APK signing so the same APK installs cleanly on Android 7–15 phones, POS tablets, BlissOS, and PrimeOS. Note: Never install an unextracted GitHub Actions <code className="font-mono">.zip</code> artifact directly on Android — either extract it first or download the direct <code className="font-mono">.apk</code> from <strong>Releases</strong>.
                 </p>
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div className="rounded-2xl border border-slate-200 dark:border-slate-800 p-4 space-y-2.5 bg-white/80 dark:bg-slate-900/75">
                   <div className="text-xs font-extrabold text-slate-900 dark:text-white">
-                    Method 1 · Automatic Cloud APK (GitHub Actions)
+                    Method 1 · Direct Signed APK (GitHub Actions + Releases)
                   </div>
                   <ol className="list-decimal pl-4 space-y-1.5 text-slate-600 dark:text-slate-300 leading-relaxed">
                     <li>Export or push this project to your GitHub repository.</li>
                     <li>
-                      Open the <strong>Actions</strong> tab and select{' '}
-                      <code className="font-mono text-slate-900 dark:text-white">
-                        Build Android &amp; BlissOS/PrimeOS APK
-                      </code>
-                      .
+                      Open <strong>Actions → Build Signed Android &amp; BlissOS/PrimeOS APK</strong> and click <strong>Run workflow</strong>.
                     </li>
                     <li>
-                      Click <strong>Run workflow</strong> (or push to <code className="font-mono">main</code>).
+                      GitHub automatically runs <code className="font-mono">zipalign</code>, <code className="font-mono">apksigner</code> (v1+v2+v3), and publishes a direct <code className="font-mono">.apk</code> under your repository <strong>Releases</strong> tab.
                     </li>
                     <li>
-                      Download the artifact{' '}
-                      <strong>Trivox-POS-Universal-Android-BlissOS-APK</strong> containing{' '}
-                      <code className="font-mono">app-debug.apk</code>.
+                      If downloading from workflow Artifacts instead of Releases, unzip <code className="font-mono">TrivoxPOS-*-signed-apk.zip</code> first before installing <code className="font-mono">TrivoxPOS-v1.1.0-universal-signed.apk</code>.
                     </li>
                   </ol>
                 </div>
 
                 <div className="rounded-2xl border border-slate-200 dark:border-slate-800 p-4 space-y-2.5 bg-white/80 dark:bg-slate-900/75">
                   <div className="text-xs font-extrabold text-slate-900 dark:text-white">
-                    Method 2 · Build Locally (Android Studio / Terminal)
+                    Method 2 · Build Signed Release APK Locally
                   </div>
                   <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
-                    With Java 21 &amp; Android SDK installed, run this single command to sync the web bundle and build <code className="font-mono">android/app/build/outputs/apk/debug/app-debug.apk</code>:
+                    With Java 21 &amp; Android SDK installed, run this single command to build the web bundle, sync Capacitor assets, and compile the signed APK at <code className="font-mono">android/app/build/outputs/apk/release/app-release.apk</code>:
                   </p>
                   <div className="rounded-xl bg-slate-950 text-slate-100 p-2.5 font-mono text-[11px] break-all">
                     {apkBuildCmd}
@@ -206,15 +205,31 @@ export const PublishGuideModal: React.FC<PublishGuideModalProps> = ({
 
           {tab === 'publish' && (
             <div className="space-y-4">
-              <div className="rounded-2xl border border-slate-200 dark:border-slate-800 p-4 space-y-3 bg-white/80 dark:bg-slate-900/75">
-                <div className="text-sm font-extrabold text-slate-900 dark:text-white">
-                  Option A · Free Hosting on Cloudflare Pages (Recommended)
+              <div className="rounded-2xl border border-blue-200 dark:border-blue-800 bg-blue-50/70 dark:bg-blue-950/35 p-4 space-y-2.5">
+                <div className="text-sm font-extrabold text-blue-950 dark:text-blue-200">
+                  Step-by-Step · Publish Trivox POS Online for All Shops
                 </div>
-                <ol className="list-decimal pl-4 space-y-1.5 text-slate-600 dark:text-slate-300 leading-relaxed">
+                <ol className="list-decimal pl-4 space-y-1.5 text-slate-700 dark:text-slate-300 leading-relaxed">
                   <li>
-                    Run <code className="font-mono">npm run build</code> or deploy directly with Wrangler CLI:
+                    <strong>Build Production Bundle:</strong> Run <code className="font-mono">npm run build</code> (creates the ready-to-host <code className="font-mono">dist/</code> folder).
+                  </li>
+                  <li>
+                    <strong>Deploy to Free Global Hosting (Cloudflare Pages, Vercel, or Netlify):</strong> Upload the <code className="font-mono">dist/</code> folder or link your GitHub repository with Build Command <code className="font-mono">npm run build</code> and Output Directory <code className="font-mono">dist</code>.
+                  </li>
+                  <li>
+                    <strong>Authorize Your Domain in Firebase Console:</strong> Go to{' '}
+                    <strong>Firebase Console → Authentication → Settings → Authorized domains</strong> and add your live URL (e.g. <code className="font-mono">pos.trivoxsolutions.online</code> or <code className="font-mono">*.pages.dev</code>) so Master Provider Login &amp; Google Cloud Backup work.
+                  </li>
+                  <li>
+                    <strong>Add Client Shops Safely:</strong> Open <strong>Provider Admin</strong>, sign in with your Master Provider email, enter the client&apos;s <strong>Shop Name</strong>, generate a <strong>License Key</strong>, and send both to the shop owner. They log in cleanly to their isolated shop without seeing other tenants.
                   </li>
                 </ol>
+              </div>
+
+              <div className="rounded-2xl border border-slate-200 dark:border-slate-800 p-4 space-y-3 bg-white/80 dark:bg-slate-900/75">
+                <div className="text-sm font-extrabold text-slate-900 dark:text-white">
+                  Option A · Deploy via Cloudflare Pages CLI
+                </div>
                 <div className="rounded-xl bg-slate-950 text-slate-100 p-2.5 font-mono text-[11px] break-all">
                   {cloudflareCmd}
                 </div>
@@ -228,16 +243,6 @@ export const PublishGuideModal: React.FC<PublishGuideModalProps> = ({
                     <span>{copiedId === 'cf-cmd' ? 'Copied' : 'Copy Cloudflare Deploy Command'}</span>
                   </button>
                 </div>
-                <ol start={2} className="list-decimal pl-4 space-y-1.5 text-slate-600 dark:text-slate-300 leading-relaxed">
-                  <li>
-                    Or connect your GitHub repo in <strong>Cloudflare Dashboard → Workers &amp; Pages → Create</strong> with Build Command{' '}
-                    <code className="font-mono">npm run build</code> and Output Directory <code className="font-mono">dist</code>.
-                  </li>
-                  <li>
-                    In <strong>Firebase Console → Authentication → Authorized Domains</strong>, add your Cloudflare domain (e.g.{' '}
-                    <code className="font-mono">pos.trivoxsolutions.online</code>) so Google Login works everywhere.
-                  </li>
-                </ol>
               </div>
 
               <div className="rounded-2xl border border-slate-200 dark:border-slate-800 p-4 space-y-2 bg-white/80 dark:bg-slate-900/75">
@@ -253,7 +258,7 @@ export const PublishGuideModal: React.FC<PublishGuideModalProps> = ({
             </div>
           )}
 
-          {tab === 'website' && (
+          {isProvider && tab === 'website' && (
             <div className="space-y-4">
               <div className="rounded-2xl border border-slate-200 dark:border-slate-800 p-4 space-y-3 bg-white/80 dark:bg-slate-900/75">
                 <div className="flex flex-wrap items-center justify-between gap-2">

@@ -2,16 +2,21 @@ import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   CalendarClock,
+  Check,
   Download,
   Edit3,
   EyeOff,
+  FileJson,
   FileSpreadsheet,
+  FileUp,
+  History,
   PackagePlus,
   Plus,
   Printer,
   RefreshCw,
   ScanBarcode,
   Search,
+  SlidersHorizontal,
   Sparkles,
   Star,
   Trash2,
@@ -22,9 +27,12 @@ import type {
   Category,
   KotStation,
   MenuItem,
+  PrinterSettings,
   ProductUnit,
   ShopConfig,
   StaffUser,
+  StockAdjustmentEntry,
+  StockAdjustmentReason,
 } from '../types/pos';
 import {
   formatMoney,
@@ -32,7 +40,18 @@ import {
   hasPermission,
   isItemExpiringSoon,
 } from '../core/posEngine';
+import { exportTextFileWithAndroidSupport } from '../services/backupService';
 import { exportInventoryWorkbook } from '../services/excelExportService';
+import { dispatchThermalPrintJob } from '../services/printerService';
+import {
+  applyImportedMenuToDatabase,
+  buildSampleMenuCsvTemplate,
+  buildSampleMenuJsonTemplate,
+  exportMenuAsJson,
+  parseImportedMenuText,
+  type MenuImportMode,
+  type ParsedMenuImport,
+} from '../services/menuImportService';
 import { playPosBeep } from '../services/soundService';
 import { ProductBarcodeSvg } from './MenuArtwork';
 import { BarcodeScannerModal } from './BarcodeScannerModal';
@@ -43,6 +62,8 @@ interface InventoryMenuViewProps {
   currentUser: StaffUser;
   categories: Category[];
   menuItems: MenuItem[];
+  printers?: PrinterSettings;
+  stockAdjustments?: StockAdjustmentEntry[];
   initialCreateBarcode?: string | null;
   onClearInitialCreateBarcode?: () => void;
   cloudConnected?: boolean;
@@ -53,7 +74,20 @@ interface InventoryMenuViewProps {
   onSaveMenuItem: (item: MenuItem) => void;
   onDeleteMenuItem: (itemId: string) => void;
   onRestockItem: (itemId: string, newQty: number) => void;
+  onAdjustStock?: (payload: {
+    itemId: string;
+    delta: number;
+    reason: StockAdjustmentReason;
+    note?: string;
+    supplierName?: string;
+    costPrice?: number;
+  }) => void;
   onBulkRestockLowStock?: (increment: number) => void;
+  onImportMenuBatch?: (payload: {
+    categories: Category[];
+    menuItems: MenuItem[];
+    summary: string;
+  }) => void;
 }
 
 const UNIT_OPTIONS: ProductUnit[] = ['pcs', 'kg', 'g', 'ltr', 'pack', 'box'];
@@ -80,6 +114,8 @@ export const InventoryMenuView: React.FC<InventoryMenuViewProps> = ({
   currentUser,
   categories,
   menuItems,
+  printers,
+  stockAdjustments = [],
   initialCreateBarcode,
   onClearInitialCreateBarcode,
   cloudConnected,
@@ -90,17 +126,38 @@ export const InventoryMenuView: React.FC<InventoryMenuViewProps> = ({
   onSaveMenuItem,
   onDeleteMenuItem,
   onRestockItem,
+  onAdjustStock,
   onBulkRestockLowStock,
+  onImportMenuBatch,
 }) => {
   const isMartMode = shop.businessType === 'mart_grocery';
   const [search, setSearch] = useState('');
-  const [stockFilter, setStockFilter] = useState<'all' | 'low' | 'expiring'>('all');
+  const [stockFilter, setStockFilter] = useState<'all' | 'low' | 'out' | 'expiring'>('all');
+  const [categoryFilter, setCategoryFilter] = useState<string>('all');
   const [restockTarget, setRestockTarget] = useState<MenuItem | null>(null);
   const [restockQty, setRestockQty] = useState('');
+  const [adjustTarget, setAdjustTarget] = useState<MenuItem | null>(null);
+  const [adjustReason, setAdjustReason] = useState<StockAdjustmentReason>('purchase');
+  const [adjustQty, setAdjustQty] = useState('10');
+  const [adjustSupplier, setAdjustSupplier] = useState('');
+  const [adjustCostPrice, setAdjustCostPrice] = useState('');
+  const [adjustNote, setAdjustNote] = useState('');
+  const [showStockHistoryModal, setShowStockHistoryModal] = useState(false);
   const [editingItem, setEditingItem] = useState<MenuItem | null>(null);
   const [labelTarget, setLabelTarget] = useState<MenuItem | null>(null);
   const [showShelfSheetModal, setShowShelfSheetModal] = useState(false);
   const [showScanner, setShowScanner] = useState(false);
+
+  // Universal Menu File Importer state
+  const [showImportModal, setShowImportModal] = useState(false);
+  const [importRawText, setImportRawText] = useState('');
+  const [importFileName, setImportFileName] = useState('');
+  const [importMode, setImportMode] = useState<MenuImportMode>(
+    menuItems.length === 0 ? 'replace' : 'merge'
+  );
+  const [importPreview, setImportPreview] = useState<ParsedMenuImport | null>(null);
+  const [importError, setImportError] = useState('');
+  const [importSuccessBanner, setImportSuccessBanner] = useState('');
 
   const [newVarName, setNewVarName] = useState('');
   const [newVarPrice, setNewVarPrice] = useState('');
@@ -155,6 +212,7 @@ export const InventoryMenuView: React.FC<InventoryMenuViewProps> = ({
   const lowStockCount = menuItems.filter(
     (m) => m.trackStock && m.stockQty <= m.lowStockThreshold
   ).length;
+  const outOfStockCount = menuItems.filter((m) => m.trackStock && m.stockQty <= 0).length;
 
   const expiringCount = menuItems.filter((m) => isItemExpiringSoon(m.expiryDate, 14).expiring).length;
 
@@ -178,7 +236,13 @@ export const InventoryMenuView: React.FC<InventoryMenuViewProps> = ({
       : null;
 
   const filtered = menuItems.filter((item) => {
+    if (categoryFilter !== 'all' && item.categoryId !== categoryFilter) {
+      return false;
+    }
     if (stockFilter === 'low' && !(item.trackStock && item.stockQty <= item.lowStockThreshold)) {
+      return false;
+    }
+    if (stockFilter === 'out' && !(item.trackStock && item.stockQty <= 0)) {
       return false;
     }
     if (stockFilter === 'expiring' && !isItemExpiringSoon(item.expiryDate, 14).expiring) {
@@ -192,6 +256,41 @@ export const InventoryMenuView: React.FC<InventoryMenuViewProps> = ({
       (item.barcode && item.barcode.toLowerCase().includes(q))
     );
   });
+
+  const downloadTextFile = (filename: string, content: string, mime: string) => {
+    exportTextFileWithAndroidSupport(content, filename, mime);
+  };
+
+  const handlePrintThermalReorderSlip = () => {
+    const lowItems = menuItems.filter((m) => m.trackStock && m.stockQty <= m.lowStockThreshold);
+    const lines: string[] = [
+      shop.name.toUpperCase(),
+      'LOW & OUT-OF-STOCK REORDER LIST',
+      new Date().toLocaleString(),
+      '--------------------------------',
+      ...lowItems.map(
+        (m) =>
+          `${m.name.slice(0, 20).padEnd(20)} ${String(m.stockQty)}/${m.lowStockThreshold}${m.unit || ''}`
+      ),
+      '--------------------------------',
+      `Total SKUs to Reorder: ${lowItems.length}`,
+    ];
+    if (printers?.customerPrinter) {
+      void dispatchThermalPrintJob(
+        printers.customerPrinter,
+        'inventory_reorder',
+        lines.join('\n')
+      );
+      playPosBeep('settle');
+    } else {
+      downloadTextFile(
+        `TrivoxPOS_${shop.shop_id}_Reorder_List_${new Date().toISOString().slice(0, 10)}.txt`,
+        lines.join('\n'),
+        'text/plain;charset=utf-8;'
+      );
+      playPosBeep('add');
+    }
+  };
 
   const handleExportMenuCsv = () => {
     playPosBeep('add');
@@ -212,17 +311,104 @@ export const InventoryMenuView: React.FC<InventoryMenuViewProps> = ({
         m.available,
       ].join(',');
     });
-    const blob = new Blob([[header, ...rows].join('\n')], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `TrivoxPOS_Catalog_${new Date().toISOString().slice(0, 10)}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
+    downloadTextFile(
+      `TrivoxPOS_Catalog_${new Date().toISOString().slice(0, 10)}.csv`,
+      [header, ...rows].join('\n'),
+      'text/csv;charset=utf-8;'
+    );
+  };
+
+  const handleExportMenuJson = () => {
+    playPosBeep('add');
+    const json = exportMenuAsJson(shop, categories, menuItems);
+    downloadTextFile(
+      `TrivoxPOS_Menu_${shop.shop_id}_${new Date().toISOString().slice(0, 10)}.json`,
+      json,
+      'application/json;charset=utf-8;'
+    );
+  };
+
+  const handleParseMenuImport = (textToParse: string) => {
+    setImportError('');
+    try {
+      const parsed = parseImportedMenuText(textToParse);
+      setImportPreview(parsed);
+      playPosBeep('add');
+    } catch (err) {
+      setImportPreview(null);
+      playPosBeep('error');
+      setImportError(err instanceof Error ? err.message : 'Unable to parse menu file.');
+    }
+  };
+
+  const handleSelectMenuFile = async (file: File | undefined) => {
+    if (!file) return;
+    setImportFileName(file.name);
+    const text = await file.text();
+    setImportRawText(text);
+    handleParseMenuImport(text);
+  };
+
+  const handleImportTextChange = (nextText: string) => {
+    setImportRawText(nextText);
+    setImportError('');
+    const t = nextText.trim();
+    if (!t) {
+      setImportPreview(null);
+      return;
+    }
+    if (t.startsWith('{') || t.startsWith('[') || t.startsWith('```')) {
+      try {
+        const parsed = parseImportedMenuText(nextText);
+        setImportPreview(parsed);
+      } catch {
+        setImportPreview(null);
+      }
+    }
+  };
+
+  const handleCommitMenuImport = () => {
+    if (!onImportMenuBatch) return;
+    let targetPreview = importPreview;
+    if (!targetPreview && importRawText.trim()) {
+      try {
+        targetPreview = parseImportedMenuText(importRawText);
+        setImportPreview(targetPreview);
+        setImportError('');
+      } catch (err) {
+        playPosBeep('error');
+        setImportError(err instanceof Error ? err.message : 'Unable to parse menu data.');
+        return;
+      }
+    }
+    if (!targetPreview) return;
+
+    const applied = applyImportedMenuToDatabase(
+      categories,
+      menuItems,
+      targetPreview,
+      importMode
+    );
+    const summary =
+      importMode === 'replace'
+        ? `Replaced menu with ${applied.menuItems.length} items across ${applied.categories.length} categories`
+        : `Imported menu (+${applied.addedCount} added, ${applied.updatedCount} updated, +${applied.createdCategoriesCount} categories)`;
+    onImportMenuBatch({
+      categories: applied.categories,
+      menuItems: applied.menuItems,
+      summary,
+    });
+    playPosBeep('settle');
+    setShowImportModal(false);
+    setImportPreview(null);
+    setImportRawText('');
+    setImportFileName('');
+    setCategoryFilter('all');
+    setImportSuccessBanner(summary);
   };
 
   return (
-    <div className="flex-1 min-h-0 flex flex-col p-5 gap-4 overflow-hidden">
+    <div className="flex-1 min-h-0 flex flex-col p-3 sm:p-5 gap-3 sm:gap-4 overflow-hidden">
       {/* Header Toolbar */}
       <div className="glass-bubble-panel rounded-[22px] p-4 flex flex-wrap items-center justify-between gap-3 shrink-0">
         <div>
@@ -242,25 +428,6 @@ export const InventoryMenuView: React.FC<InventoryMenuViewProps> = ({
                 </span>
               </>
             )}
-            {shop.websitePublished && (
-              <>
-                {' · '}
-                <span className="text-emerald-700 dark:text-emerald-400 font-semibold">
-                  {websiteSyncState === 'syncing'
-                    ? 'Uploading menu to website...'
-                    : cloudConnected
-                    ? `Website Auto-Sync Active${
-                        lastWebsiteSyncAt
-                          ? ` (${new Date(lastWebsiteSyncAt).toLocaleTimeString([], {
-                              hour: '2-digit',
-                              minute: '2-digit',
-                            })})`
-                          : ''
-                      }`
-                    : 'Sign in Cloud on Backup tab to auto-sync website'}
-                </span>
-              </>
-            )}
           </p>
         </div>
 
@@ -272,7 +439,7 @@ export const InventoryMenuView: React.FC<InventoryMenuViewProps> = ({
               placeholder="Filter name, SKU or barcode..."
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              className="h-10 pl-10 pr-4 rounded-full border border-slate-300/80 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs w-64 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
+              className="h-10 pl-10 pr-4 rounded-full border border-slate-300/80 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs w-full sm:w-64 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
             />
           </div>
 
@@ -288,7 +455,7 @@ export const InventoryMenuView: React.FC<InventoryMenuViewProps> = ({
             <span>Scan Lookup</span>
           </button>
 
-          <div className="flex items-center gap-1 p-1 bubble-dock rounded-full">
+          <div className="flex items-center gap-1 p-1 bubble-dock rounded-full max-w-full overflow-x-auto no-scrollbar">
             <button
               type="button"
               onClick={() => {
@@ -317,6 +484,18 @@ export const InventoryMenuView: React.FC<InventoryMenuViewProps> = ({
               type="button"
               onClick={() => {
                 playPosBeep('tap');
+                setStockFilter('out');
+              }}
+              className={`h-9 px-3 rounded-full text-xs font-bold whitespace-nowrap shrink-0 ${
+                stockFilter === 'out' ? 'btn-3d-rose' : 'text-slate-600 dark:text-slate-400'
+              }`}
+            >
+              Out ({outOfStockCount})
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                playPosBeep('tap');
                 setStockFilter('expiring');
               }}
               className={`h-9 px-3 rounded-full text-xs font-bold whitespace-nowrap shrink-0 ${
@@ -326,6 +505,31 @@ export const InventoryMenuView: React.FC<InventoryMenuViewProps> = ({
               Expiring ({expiringCount})
             </button>
           </div>
+
+          <button
+            type="button"
+            onClick={() => {
+              playPosBeep('tap');
+              setShowStockHistoryModal(true);
+            }}
+            className="h-10 px-3.5 rounded-full btn-3d-surface text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            title="View Stock Purchases, Wastage & Audit Trail"
+          >
+            <History className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
+            <span>History ({stockAdjustments.length})</span>
+          </button>
+
+          {lowStockCount > 0 && (
+            <button
+              type="button"
+              onClick={handlePrintThermalReorderSlip}
+              className="h-10 px-3.5 rounded-full btn-3d-amber text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              title="Print Low Stock Reorder Slip on Thermal Printer"
+            >
+              <Printer className="h-3.5 w-3.5" />
+              <span>Reorder Slip</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -365,22 +569,31 @@ export const InventoryMenuView: React.FC<InventoryMenuViewProps> = ({
             <span>CSV</span>
           </button>
 
-          {shop.websitePublished && onSyncWebsiteNow && canEdit && (
+          <button
+            type="button"
+            onClick={handleExportMenuJson}
+            className="h-10 px-3.5 rounded-full btn-3d-surface text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            title="Download reusable Trivox JSON menu file for backup or another shop"
+          >
+            <FileJson className="h-3.5 w-3.5 text-violet-600 dark:text-violet-400" />
+            <span>JSON</span>
+          </button>
+
+          {canEdit && onImportMenuBatch && (
             <button
               type="button"
-              disabled={websiteSyncState === 'syncing'}
               onClick={() => {
                 playPosBeep('tap');
-                onSyncWebsiteNow();
+                setImportError('');
+                setImportPreview(null);
+                setImportMode(menuItems.length === 0 ? 'replace' : 'merge');
+                setShowImportModal(true);
               }}
-              className="h-10 px-3.5 rounded-full btn-3d-emerald text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-60"
+              className="h-10 px-4 rounded-full btn-3d-amber text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              title="Upload a JSON or CSV menu file generated from a menu picture or spreadsheet"
             >
-              {websiteSyncState === 'syncing' ? (
-                <RefreshCw className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <UploadCloud className="h-3.5 w-3.5" />
-              )}
-              <span>{websiteSyncState === 'syncing' ? 'Syncing...' : 'Sync Website'}</span>
+              <FileUp className="h-3.5 w-3.5" />
+              <span>Import Menu</span>
             </button>
           )}
 
@@ -413,6 +626,22 @@ export const InventoryMenuView: React.FC<InventoryMenuViewProps> = ({
           )}
         </div>
       </div>
+
+      {importSuccessBanner && (
+        <div className="rounded-2xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50/90 dark:bg-emerald-950/50 px-4 py-2.5 flex items-center justify-between gap-3 text-xs font-bold text-emerald-800 dark:text-emerald-200 shrink-0">
+          <div className="flex items-center gap-2">
+            <Check className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+            <span>{importSuccessBanner}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setImportSuccessBanner('')}
+            className="text-emerald-700 dark:text-emerald-300 hover:underline"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {/* Live Inventory Valuation Strip */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 shrink-0">
@@ -469,10 +698,89 @@ export const InventoryMenuView: React.FC<InventoryMenuViewProps> = ({
         </div>
       </div>
 
+      {/* Category Filter Strip */}
+      {categories.length > 0 && (
+        <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              playPosBeep('tap');
+              setCategoryFilter('all');
+            }}
+            className={`h-8 px-3.5 rounded-full text-xs font-bold whitespace-nowrap shrink-0 ${
+              categoryFilter === 'all' ? 'btn-3d-primary' : 'btn-3d-surface'
+            }`}
+          >
+            All Categories ({menuItems.length})
+          </button>
+          {[...categories]
+            .sort((a, b) => a.sortOrder - b.sortOrder)
+            .map((c) => {
+              const count = menuItems.filter((m) => m.categoryId === c.id).length;
+              return (
+                <button
+                  key={c.id}
+                  type="button"
+                  onClick={() => {
+                    playPosBeep('tap');
+                    setCategoryFilter(c.id);
+                  }}
+                  className={`h-8 px-3.5 rounded-full text-xs font-bold whitespace-nowrap shrink-0 ${
+                    categoryFilter === c.id ? 'btn-3d-primary' : 'btn-3d-surface'
+                  }`}
+                >
+                  {c.name} ({count})
+                </button>
+              );
+            })}
+        </div>
+      )}
+
       {/* Inventory Table */}
       <div className="flex-1 min-h-0 glass-bubble-panel rounded-[24px] overflow-hidden flex flex-col">
+        {menuItems.length === 0 ? (
+          <div className="flex-1 flex flex-col items-center justify-center p-8 text-center space-y-4">
+            <div className="h-14 w-14 rounded-2xl btn-3d-amber flex items-center justify-center">
+              <FileUp className="h-7 w-7" />
+            </div>
+            <div className="space-y-1 max-w-md">
+              <h2 className="text-base font-extrabold text-slate-900 dark:text-white">
+                No Menu Items Loaded Yet
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                Upload a <strong>.json</strong> or <strong>.csv</strong> menu file prepared for this shop (for example, generated from a menu picture) to instantly add all categories, prices, variants, and add-ons.
+              </p>
+            </div>
+            {canEdit && (
+              <div className="flex flex-wrap items-center justify-center gap-2.5">
+                {onImportMenuBatch && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      playPosBeep('tap');
+                      setImportMode('replace');
+                      setShowImportModal(true);
+                    }}
+                    className="h-11 px-5 rounded-full btn-3d-primary text-xs font-bold flex items-center gap-2"
+                  >
+                    <FileUp className="h-4 w-4" />
+                    <span>Upload Menu File (JSON / CSV)</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => openNewProductWithBarcode('')}
+                  className="h-11 px-5 rounded-full btn-3d-surface text-xs font-bold flex items-center gap-2"
+                >
+                  <Plus className="h-4 w-4" />
+                  <span>Add Single Item</span>
+                </button>
+              </div>
+            )}
+          </div>
+        ) : (
         <div className="flex-1 overflow-auto pos-scroll">
-          <table className="w-full text-left border-collapse">
+          <table className="w-full min-w-[680px] text-left border-collapse">
             <thead className="bg-slate-50/95 dark:bg-slate-900/95 backdrop-blur-md border-b border-slate-200 dark:border-slate-800 sticky top-0 z-10">
               <tr className="text-[11px] font-bold text-slate-500 dark:text-slate-400">
                 <th className="py-3 px-4">Product, SKU &amp; Barcode</th>
@@ -630,18 +938,41 @@ export const InventoryMenuView: React.FC<InventoryMenuViewProps> = ({
                           </button>
                         )}
                         {item.trackStock && canEdit && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              playPosBeep('tap');
-                              setRestockTarget(item);
-                              setRestockQty(String(item.stockQty + 20));
-                            }}
-                            className="h-9 px-3.5 rounded-full btn-3d-emerald text-xs font-bold inline-flex items-center gap-1"
-                          >
-                            <PackagePlus className="h-3.5 w-3.5" />
-                            Restock
-                          </button>
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                playPosBeep('tap');
+                                setRestockTarget(item);
+                                setRestockQty(String(item.stockQty + 20));
+                              }}
+                              className="h-9 px-3.5 rounded-full btn-3d-emerald text-xs font-bold inline-flex items-center gap-1"
+                            >
+                              <PackagePlus className="h-3.5 w-3.5" />
+                              Restock
+                            </button>
+                            {onAdjustStock && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  playPosBeep('tap');
+                                  setAdjustTarget(item);
+                                  setAdjustReason('purchase');
+                                  setAdjustQty('10');
+                                  setAdjustSupplier('');
+                                  setAdjustCostPrice(
+                                    item.costPrice !== undefined ? String(item.costPrice) : ''
+                                  );
+                                  setAdjustNote('');
+                                }}
+                                title="Log Stock Purchase, Wastage, Damage or Count Audit"
+                                className="h-9 px-3 rounded-full btn-3d-surface text-[11px] font-bold inline-flex items-center gap-1"
+                              >
+                                <SlidersHorizontal className="h-3 w-3 text-amber-600 dark:text-amber-400" />
+                                <span>Adjust</span>
+                              </button>
+                            )}
+                          </>
                         )}
                         {canEdit && (
                           <button
@@ -677,6 +1008,7 @@ export const InventoryMenuView: React.FC<InventoryMenuViewProps> = ({
             </tbody>
           </table>
         </div>
+        )}
       </div>
 
       {/* Printable Shelf / Barcode Sticker Modal */}
@@ -748,8 +1080,8 @@ export const InventoryMenuView: React.FC<InventoryMenuViewProps> = ({
 
       {/* Printable A4 Multi-Label Shelf Tag Sheet */}
       {showShelfSheetModal && (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-md flex items-center justify-center p-4">
-          <div className="glass-bubble-panel rounded-[28px] w-full max-w-4xl max-h-[92vh] flex flex-col overflow-hidden shadow-2xl">
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-md flex items-center justify-center p-3 sm:p-4">
+          <div className="glass-bubble-panel rounded-[28px] w-full max-w-4xl max-h-[92dvh] flex flex-col overflow-hidden shadow-2xl">
             <div className="px-6 py-4 border-b border-slate-200/70 dark:border-slate-800 flex items-center justify-between gap-3 shrink-0">
               <div>
                 <h3 className="text-base font-extrabold text-slate-900 dark:text-white">
@@ -1448,6 +1780,498 @@ export const InventoryMenuView: React.FC<InventoryMenuViewProps> = ({
           }}
           onClose={() => setShowScanner(false)}
         />
+      )}
+
+      {/* Universal Menu File Importer Modal */}
+      {showImportModal && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/65 backdrop-blur-md flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Import Menu File"
+        >
+          <div className="glass-bubble-panel rounded-[28px] w-full max-w-4xl max-h-[92vh] flex flex-col shadow-2xl overflow-hidden">
+            <div className="px-6 py-4 border-b border-slate-200/70 dark:border-slate-800 flex items-center justify-between gap-3 shrink-0">
+              <div className="flex items-center gap-3">
+                <div className="h-10 w-10 rounded-full btn-3d-amber flex items-center justify-center shrink-0">
+                  <FileUp className="h-5 w-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-extrabold text-slate-900 dark:text-white">
+                    Upload Shop Menu File (JSON or CSV)
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Load custom categories, items, prices, sizes, and add-ons exclusively into {shop.name}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowImportModal(false)}
+                aria-label="Close Menu Importer"
+                className="h-9 w-9 rounded-full btn-3d-surface flex items-center justify-center"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto pos-scroll p-6 space-y-4 text-xs">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {/* File Drop / Picker */}
+                <div className="rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 bg-slate-50/75 dark:bg-slate-900/60 p-4 space-y-3">
+                  <div className="font-extrabold text-slate-900 dark:text-white">
+                    1. Choose .json or .csv Menu File
+                  </div>
+                  <input
+                    type="file"
+                    accept=".json,.csv,.txt,application/json,text/csv"
+                    onChange={(e) => void handleSelectMenuFile(e.target.files?.[0])}
+                    className="block w-full text-xs text-slate-600 dark:text-slate-300 file:mr-3 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-xs file:font-bold file:bg-blue-600 file:text-white hover:file:bg-blue-700 cursor-pointer"
+                  />
+                  {importFileName && (
+                    <div className="text-[11px] font-mono text-blue-600 dark:text-blue-400">
+                      Loaded: {importFileName}
+                    </div>
+                  )}
+                  <div className="flex flex-wrap gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        downloadTextFile(
+                          'TrivoxPOS_Sample_Menu.json',
+                          buildSampleMenuJsonTemplate(shop.businessType),
+                          'application/json;charset=utf-8;'
+                        )
+                      }
+                      className="h-8 px-3 rounded-full btn-3d-surface text-[11px] font-bold flex items-center gap-1"
+                    >
+                      <Download className="h-3 w-3" />
+                      <span>Sample JSON</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        downloadTextFile(
+                          'TrivoxPOS_Sample_Menu.csv',
+                          buildSampleMenuCsvTemplate(shop.businessType),
+                          'text/csv;charset=utf-8;'
+                        )
+                      }
+                      className="h-8 px-3 rounded-full btn-3d-surface text-[11px] font-bold flex items-center gap-1"
+                    >
+                      <Download className="h-3 w-3" />
+                      <span>Sample CSV</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Import Mode Selector */}
+                <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white/80 dark:bg-slate-900/60 p-4 space-y-2.5">
+                  <div className="font-extrabold text-slate-900 dark:text-white">
+                    2. Import Mode for {shop.name}
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        playPosBeep('tap');
+                        setImportMode('merge');
+                      }}
+                      className={`p-3 rounded-2xl text-left transition-all ${
+                        importMode === 'merge' ? 'btn-3d-primary' : 'btn-3d-surface'
+                      }`}
+                    >
+                      <div className="font-extrabold text-xs">Merge &amp; Update</div>
+                      <div
+                        className={`text-[11px] mt-0.5 ${
+                          importMode === 'merge' ? 'text-blue-100' : 'text-slate-500 dark:text-slate-400'
+                        }`}
+                      >
+                        Keep existing items, add new &amp; update matching SKUs
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        playPosBeep('tap');
+                        setImportMode('replace');
+                      }}
+                      className={`p-3 rounded-2xl text-left transition-all ${
+                        importMode === 'replace' ? 'btn-3d-amber' : 'btn-3d-surface'
+                      }`}
+                    >
+                      <div className="font-extrabold text-xs">Replace Entire Menu</div>
+                      <div
+                        className={`text-[11px] mt-0.5 ${
+                          importMode === 'replace' ? 'text-amber-50' : 'text-slate-500 dark:text-slate-400'
+                        }`}
+                      >
+                        Clear current menu and load only this file
+                      </div>
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {/* Paste JSON/CSV Directly */}
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label
+                    htmlFor="menu-import-textarea"
+                    className="font-bold text-slate-700 dark:text-slate-300"
+                  >
+                    Enter / Paste Menu JSON Code (Auto-Detects &amp; Adds Menu)
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleParseMenuImport(importRawText)}
+                      className="h-8 px-3.5 rounded-full btn-3d-surface text-[11px] font-bold"
+                    >
+                      Validate &amp; Preview
+                    </button>
+                    {importRawText.trim() && (
+                      <button
+                        type="button"
+                        onClick={handleCommitMenuImport}
+                        disabled={!onImportMenuBatch}
+                        className="h-8 px-3.5 rounded-full btn-3d-emerald text-[11px] font-bold"
+                      >
+                        {importPreview
+                          ? `Add ${importPreview.items.length} Items Now`
+                          : 'Add JSON Menu Now'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <textarea
+                  id="menu-import-textarea"
+                  rows={5}
+                  value={importRawText}
+                  onChange={(e) => handleImportTextChange(e.target.value)}
+                  placeholder='Paste JSON code e.g. {"categories":["Burgers"],"items":[{"name":"Zinger","category":"Burgers","price":450}]} or category blocks...'
+                  className="w-full rounded-2xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 p-3 font-mono text-[11px] text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                />
+              </div>
+
+              {importError && (
+                <div
+                  role="alert"
+                  className="rounded-2xl border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/60 px-4 py-3 text-xs font-semibold text-rose-700 dark:text-rose-300"
+                >
+                  {importError}
+                </div>
+              )}
+
+              {/* Live Parsed Preview */}
+              {importPreview && (
+                <div className="rounded-2xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50/60 dark:bg-emerald-950/25 p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-extrabold text-emerald-900 dark:text-emerald-200">
+                      Ready to Import ({importPreview.format.toUpperCase()}): {importPreview.items.length} Items across {importPreview.categories.length} Categories
+                    </div>
+                    <span className="font-mono text-[11px] text-emerald-700 dark:text-emerald-300">
+                      Mode: {importMode === 'replace' ? 'Replace Menu' : 'Merge & Update'}
+                    </span>
+                  </div>
+
+                  {importPreview.warnings.length > 0 && (
+                    <div className="rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200">
+                      {importPreview.warnings.slice(0, 3).join(' · ')}
+                    </div>
+                  )}
+
+                  <div className="max-h-52 overflow-auto rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950">
+                    <table className="w-full text-left border-collapse text-[11px]">
+                      <thead className="bg-slate-50 dark:bg-slate-900 sticky top-0">
+                        <tr className="text-slate-500 dark:text-slate-400">
+                          <th className="py-2 px-3">Item Name</th>
+                          <th className="py-2 px-3">Category</th>
+                          <th className="py-2 px-3 text-right">Price</th>
+                          <th className="py-2 px-3">Sizes / Add-ons</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {importPreview.items.slice(0, 20).map((it) => {
+                          const cat = importPreview.categories.find((c) => c.id === it.categoryId);
+                          return (
+                            <tr key={it.id}>
+                              <td className="py-1.5 px-3 font-semibold text-slate-900 dark:text-white">
+                                {it.name}
+                              </td>
+                              <td className="py-1.5 px-3 text-slate-600 dark:text-slate-300">
+                                {cat?.name || 'General Menu'}
+                              </td>
+                              <td className="py-1.5 px-3 text-right font-mono font-bold">
+                                {formatMoney(it.price, currency)}
+                              </td>
+                              <td className="py-1.5 px-3 text-slate-500 dark:text-slate-400">
+                                {it.variants.length > 0 && `${it.variants.length} size(s)`}
+                                {it.variants.length > 0 && it.modifiers.length > 0 && ' · '}
+                                {it.modifiers.length > 0 && `${it.modifiers.length} add-on(s)`}
+                                {it.variants.length === 0 && it.modifiers.length === 0 && 'Standard'}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                    {importPreview.items.length > 20 && (
+                      <div className="py-2 px-3 text-center text-[11px] text-slate-500 bg-slate-50 dark:bg-slate-900">
+                        + {importPreview.items.length - 20} more items will also be imported
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="px-6 py-4 border-t border-slate-200/70 dark:border-slate-800 flex flex-wrap items-center justify-end gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setShowImportModal(false)}
+                className="h-10 px-4 rounded-full btn-3d-surface text-xs font-bold"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={(!importPreview && !importRawText.trim()) || !onImportMenuBatch}
+                onClick={handleCommitMenuImport}
+                className="h-10 px-5 rounded-full btn-3d-emerald text-xs font-bold flex items-center gap-1.5 disabled:opacity-50"
+              >
+                <Check className="h-4 w-4" />
+                <span>
+                  {importPreview
+                    ? `Import ${importPreview.items.length} Items to ${shop.name}`
+                    : importRawText.trim()
+                    ? `Parse & Import Menu to ${shop.name}`
+                    : 'Upload or Paste JSON First'}
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Stock Adjustment Modal (Purchase / Wastage / Damage / Audit) */}
+      {adjustTarget && onAdjustStock && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              const qtyVal = parseFloat(adjustQty);
+              if (Number.isNaN(qtyVal) || qtyVal === 0) return;
+              const isDeduction = adjustReason === 'wastage' || adjustReason === 'damage';
+              const delta = isDeduction ? -Math.abs(qtyVal) : adjustReason === 'purchase' ? Math.abs(qtyVal) : qtyVal;
+              const parsedCost = parseFloat(adjustCostPrice);
+              onAdjustStock({
+                itemId: adjustTarget.id,
+                delta,
+                reason: adjustReason,
+                supplierName: adjustSupplier.trim() || undefined,
+                costPrice: Number.isFinite(parsedCost) && parsedCost > 0 ? parsedCost : undefined,
+                note: adjustNote.trim() || undefined,
+              });
+              playPosBeep('settle');
+              setAdjustTarget(null);
+            }}
+            className="glass-bubble-panel rounded-[28px] w-full max-w-md p-6 shadow-2xl space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-base font-extrabold text-slate-900 dark:text-white">
+                  Adjust Stock · {adjustTarget.name}
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Current Stock: <span className="font-mono font-bold">{adjustTarget.stockQty} {adjustTarget.unit || 'units'}</span>
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAdjustTarget(null)}
+                className="h-8 w-8 rounded-full btn-3d-surface flex items-center justify-center"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              {(
+                [
+                  { id: 'purchase', label: 'Purchase (+)' },
+                  { id: 'wastage', label: 'Wastage (-)' },
+                  { id: 'damage', label: 'Damage / Expiry (-)' },
+                  { id: 'audit', label: 'Count Audit (+/-)' },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setAdjustReason(opt.id)}
+                  className={`h-9 rounded-xl text-xs font-bold ${
+                    adjustReason === opt.id ? 'btn-3d-primary' : 'btn-3d-surface'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="text-[11px] font-bold text-slate-600 dark:text-slate-300">
+                  {adjustReason === 'audit'
+                    ? 'Adjustment (+/- Qty)'
+                    : adjustReason === 'purchase'
+                    ? 'Qty Purchased (+)'
+                    : 'Qty Deducted (-)'}
+                </label>
+                <input
+                  type="number"
+                  step="any"
+                  required
+                  value={adjustQty}
+                  onChange={(e) => setAdjustQty(e.target.value)}
+                  className="mt-1 w-full h-10 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 font-mono text-sm font-bold text-slate-900 dark:text-white"
+                />
+              </div>
+              <div>
+                <label className="text-[11px] font-bold text-slate-600 dark:text-slate-300">
+                  Unit Cost ({currency})
+                </label>
+                <input
+                  type="number"
+                  step="any"
+                  min={0}
+                  placeholder="Optional"
+                  value={adjustCostPrice}
+                  onChange={(e) => setAdjustCostPrice(e.target.value)}
+                  className="mt-1 w-full h-10 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 font-mono text-sm text-slate-900 dark:text-white"
+                />
+              </div>
+            </div>
+
+            {adjustReason === 'purchase' && (
+              <div>
+                <label className="text-[11px] font-bold text-slate-600 dark:text-slate-300">
+                  Supplier / Vendor Name
+                </label>
+                <input
+                  type="text"
+                  placeholder="e.g. Metro Cash & Carry"
+                  value={adjustSupplier}
+                  onChange={(e) => setAdjustSupplier(e.target.value)}
+                  className="mt-1 w-full h-10 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 text-xs text-slate-900 dark:text-white"
+                />
+              </div>
+            )}
+
+            <div>
+              <label className="text-[11px] font-bold text-slate-600 dark:text-slate-300">
+                Reason / Note
+              </label>
+              <input
+                type="text"
+                placeholder="Invoice #, reason, or shelf count note"
+                value={adjustNote}
+                onChange={(e) => setAdjustNote(e.target.value)}
+                className="mt-1 w-full h-10 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 text-xs text-slate-900 dark:text-white"
+              />
+            </div>
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setAdjustTarget(null)}
+                className="h-10 px-4 rounded-full btn-3d-surface text-xs font-bold"
+              >
+                Cancel
+              </button>
+              <button type="submit" className="h-10 px-5 rounded-full btn-3d-emerald text-xs font-bold">
+                Apply Stock Adjustment
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Stock Movement History Modal */}
+      {showStockHistoryModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="glass-bubble-panel rounded-[28px] w-full max-w-2xl max-h-[82vh] flex flex-col shadow-2xl overflow-hidden">
+            <div className="px-6 py-4 border-b border-slate-200/70 dark:border-slate-800 flex items-center justify-between">
+              <div>
+                <h3 className="text-base font-extrabold text-slate-900 dark:text-white">
+                  Stock Movement &amp; Purchase Log
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  {stockAdjustments.length} recorded inventory adjustments
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowStockHistoryModal(false)}
+                className="h-8 w-8 rounded-full btn-3d-surface flex items-center justify-center"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="p-5 overflow-y-auto pos-scroll flex-1">
+              {stockAdjustments.length === 0 ? (
+                <div className="py-10 text-center text-xs text-slate-500 dark:text-slate-400">
+                  No stock adjustments logged yet. Use <strong>Adjust</strong> on any SKU to record purchases, wastage, or stock counts.
+                </div>
+              ) : (
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] font-bold text-slate-500 dark:text-slate-400">
+                    <tr>
+                      <th className="py-2 px-3">Date / Staff</th>
+                      <th className="py-2 px-3">Item</th>
+                      <th className="py-2 px-3">Reason</th>
+                      <th className="py-2 px-3 text-right">Change</th>
+                      <th className="py-2 px-3 text-right">New Qty</th>
+                      <th className="py-2 px-3">Supplier / Note</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {stockAdjustments.slice(0, 80).map((entry) => (
+                      <tr key={entry.id}>
+                        <td className="py-2 px-3 text-[11px] text-slate-500 dark:text-slate-400">
+                          <div>{new Date(entry.createdAt).toLocaleString()}</div>
+                          <div className="font-semibold text-slate-700 dark:text-slate-300">
+                            {entry.recordedBy}
+                          </div>
+                        </td>
+                        <td className="py-2 px-3 font-bold text-slate-900 dark:text-white">
+                          {entry.itemName}
+                        </td>
+                        <td className="py-2 px-3 uppercase font-bold text-[10px] text-slate-600 dark:text-slate-300">
+                          {entry.reason}
+                        </td>
+                        <td
+                          className={`py-2 px-3 text-right font-mono font-extrabold ${
+                            entry.delta >= 0
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : 'text-rose-600 dark:text-rose-400'
+                          }`}
+                        >
+                          {entry.delta >= 0 ? `+${entry.delta}` : entry.delta}
+                        </td>
+                        <td className="py-2 px-3 text-right font-mono font-bold text-slate-800 dark:text-slate-200">
+                          {entry.newQty}
+                        </td>
+                        <td className="py-2 px-3 text-[11px] text-slate-500 dark:text-slate-400">
+                          {[entry.supplierName, entry.note].filter(Boolean).join(' · ') || '—'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

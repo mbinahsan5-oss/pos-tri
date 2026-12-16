@@ -233,12 +233,31 @@ export function deductInventoryForOrder(menuItems: MenuItem[], orderItems: Order
   });
 }
 
+export function restockInventoryForOrder(menuItems: MenuItem[], orderItems: OrderItem[]): MenuItem[] {
+  const qtyByMenuId = new Map<string, number>();
+  for (const line of orderItems) {
+    qtyByMenuId.set(line.menuItemId, (qtyByMenuId.get(line.menuItemId) || 0) + line.quantity);
+  }
+
+  return menuItems.map((item) => {
+    const restored = qtyByMenuId.get(item.id);
+    if (!restored || !item.trackStock) return item;
+    const nextQty = Math.round((item.stockQty + restored) * 1000) / 1000;
+    return {
+      ...item,
+      stockQty: nextQty,
+      available: item.stockQty <= 0 ? nextQty > 0 : item.available,
+    };
+  });
+}
+
 export interface ShiftFinancials {
   settledOrderCount: number;
   voidedOrderCount: number;
   grossSales: number;
   discountsGiven: number;
   taxCollected: number;
+  deliveryFees: number;
   cashSales: number;
   cardSales: number;
   bankSales: number;
@@ -246,7 +265,9 @@ export interface ShiftFinancials {
   drawerExpenses: number;
   totalExpenses: number;
   netProfit: number;
+  cashTopUps: number;
   expectedDrawerCash: number;
+  openingPaymentsTotal: number;
 }
 
 export function computeShiftFinancials(
@@ -277,6 +298,7 @@ export function computeShiftFinancials(
   let grossSales = 0;
   let discountsGiven = 0;
   let taxCollected = 0;
+  let deliveryFees = 0;
   let cashSales = 0;
   let cardSales = 0;
   let bankSales = 0;
@@ -293,6 +315,7 @@ export function computeShiftFinancials(
     grossSales = roundMoney(grossSales + order.grandTotal);
     discountsGiven = roundMoney(discountsGiven + order.discountTotal);
     taxCollected = roundMoney(taxCollected + order.taxTotal);
+    deliveryFees = roundMoney(deliveryFees + (order.deliveryFeeAmount || 0));
 
     const netCashForOrder = Math.max(
       0,
@@ -314,10 +337,19 @@ export function computeShiftFinancials(
   const drawerExpenses = roundMoney(
     shiftExpenses.filter((e) => e.paidFromDrawer).reduce((s, e) => s + e.amount, 0)
   );
+  const cashTopUps = roundMoney(shift.cashTopUps || 0);
   const expectedDrawerCash = roundMoney(
-    shift.openingFloat + cashSales - shift.cashPayouts - drawerExpenses
+    shift.openingFloat + cashTopUps + cashSales - shift.cashPayouts - drawerExpenses
   );
   const netProfit = roundMoney(grossSales - totalExpenses);
+  const openingPaymentsTotal = shift.openingPayments
+    ? roundMoney(
+        (shift.openingPayments.cash ?? shift.openingFloat ?? 0) +
+          (shift.openingPayments.bank || 0) +
+          (shift.openingPayments.card || 0) +
+          (shift.openingPayments.online || 0)
+      )
+    : roundMoney(shift.openingFloat || 0);
 
   return {
     settledOrderCount,
@@ -325,6 +357,7 @@ export function computeShiftFinancials(
     grossSales,
     discountsGiven,
     taxCollected,
+    deliveryFees,
     cashSales,
     cardSales,
     bankSales,
@@ -332,7 +365,85 @@ export function computeShiftFinancials(
     drawerExpenses,
     totalExpenses,
     netProfit,
+    cashTopUps,
     expectedDrawerCash,
+    openingPaymentsTotal,
+  };
+}
+
+export interface ActiveShiftTodaySummary {
+  isShiftOpen: boolean;
+  activeShift?: ShiftSession;
+  businessDateKey: string;
+  todayOrders: Order[];
+  billCount: number;
+  totalRevenue: number;
+  cashTotal: number;
+  digitalTotal: number;
+  deliveryTotal: number;
+}
+
+export function computeActiveShiftTodaySummary(
+  orders: Order[],
+  shifts: ShiftSession[],
+  shop?: Pick<ShopConfig, 'openingTime' | 'closingTime'>
+): ActiveShiftTodaySummary {
+  const activeShift = shifts.find((s) => s.status === 'open');
+  const businessDateKey = activeShift?.businessDateKey || getBusinessDateKey(new Date(), shop);
+  if (!activeShift) {
+    return {
+      isShiftOpen: false,
+      activeShift: undefined,
+      businessDateKey,
+      todayOrders: [],
+      billCount: 0,
+      totalRevenue: 0,
+      cashTotal: 0,
+      digitalTotal: 0,
+      deliveryTotal: 0,
+    };
+  }
+
+  const shiftStartMs = new Date(activeShift.openedAt).getTime();
+  const todayOrders: Order[] = [];
+  let totalRevenue = 0;
+  let cashTotal = 0;
+  let digitalTotal = 0;
+  let deliveryTotal = 0;
+
+  for (const o of orders) {
+    if (o.status !== 'settled') continue;
+    const tMs = new Date(o.settledAt || o.createdAt).getTime();
+    if (Number.isNaN(tMs) || (!Number.isNaN(shiftStartMs) && tMs < shiftStartMs)) continue;
+    todayOrders.push(o);
+    totalRevenue = roundMoney(totalRevenue + o.grandTotal);
+    const netCash = Math.max(
+      0,
+      roundMoney(o.payments.filter((p) => p.method === 'cash').reduce((s, p) => s + p.amount, 0) - o.changeDue)
+    );
+    const nonCash = roundMoney(Math.max(0, o.grandTotal - netCash));
+    cashTotal = roundMoney(cashTotal + netCash);
+    digitalTotal = roundMoney(digitalTotal + nonCash);
+    if (o.orderType === 'delivery') {
+      deliveryTotal = roundMoney(deliveryTotal + o.grandTotal);
+    }
+  }
+
+  todayOrders.sort(
+    (a, b) =>
+      new Date(b.settledAt || b.createdAt).getTime() - new Date(a.settledAt || a.createdAt).getTime()
+  );
+
+  return {
+    isShiftOpen: true,
+    activeShift,
+    businessDateKey,
+    todayOrders,
+    billCount: todayOrders.length,
+    totalRevenue,
+    cashTotal,
+    digitalTotal,
+    deliveryTotal,
   };
 }
 
@@ -342,6 +453,7 @@ export interface SalesAnalyticsSummary {
   openCount: number;
   heldCount: number;
   voidedCount: number;
+  refundedCount: number;
   avgTicket: number;
   totalTips: number;
   totalServiceCharges: number;
@@ -357,6 +469,7 @@ export function computeSalesAnalytics(orders: Order[], nowMs = Date.now()): Sale
   let openCount = 0;
   let heldCount = 0;
   let voidedCount = 0;
+  let refundedCount = 0;
   let totalTips = 0;
   let totalServiceCharges = 0;
 
@@ -385,6 +498,7 @@ export function computeSalesAnalytics(orders: Order[], nowMs = Date.now()): Sale
     if (order.status === 'open') openCount += 1;
     else if (order.status === 'held') heldCount += 1;
     else if (order.status === 'voided') voidedCount += 1;
+    else if (order.status === 'refunded') refundedCount += 1;
     else if (order.status === 'settled') {
       settledCount += 1;
       totalRevenue = roundMoney(totalRevenue + order.grandTotal);
@@ -444,6 +558,7 @@ export function computeSalesAnalytics(orders: Order[], nowMs = Date.now()): Sale
     openCount,
     heldCount,
     voidedCount,
+    refundedCount,
     avgTicket,
     totalTips,
     totalServiceCharges,
@@ -454,6 +569,251 @@ export function computeSalesAnalytics(orders: Order[], nowMs = Date.now()): Sale
   };
 }
 
+export interface DeliveryRiderOrderRef {
+  id: string;
+  orderNumber: string;
+  tokenNumber: number;
+  customerName: string;
+  zone?: string;
+  deliveryFee: number;
+  grandTotal: number;
+  dispatchStatus: 'pending' | 'out_for_delivery' | 'delivered';
+  createdAt: string;
+}
+
+export interface DeliveryRiderStats {
+  riderName: string;
+  riderPhone?: string;
+  orderNumbers: string[];
+  orderSummaries: DeliveryRiderOrderRef[];
+  totalDeliveries: number;
+  settledDeliveries: number;
+  activeDeliveries: number;
+  pendingCount: number;
+  outForDeliveryCount: number;
+  deliveredCount: number;
+  totalSales: number;
+  totalDeliveryCharges: number;
+  allDeliveryCharges: number;
+  cashCollected: number;
+  digitalCollected: number;
+  pendingCodTotal: number;
+  unsettledCodCount: number;
+  unsettledCodTotal: number;
+  settledCodTotal: number;
+  avgTicket: number;
+}
+
+export interface DeliveryZoneStats {
+  zone: string;
+  count: number;
+  revenue: number;
+  deliveryFees: number;
+}
+
+export interface DeliveryAnalyticsSummary {
+  totalOrders: number;
+  settledCount: number;
+  activeCount: number;
+  pendingCount: number;
+  outForDeliveryCount: number;
+  deliveredCount: number;
+  grossSales: number;
+  totalDeliveryFees: number;
+  allDeliveryFees: number;
+  avgTicket: number;
+  cashCollected: number;
+  digitalCollected: number;
+  pendingCodTotal: number;
+  unsettledCodTotal: number;
+  riders: DeliveryRiderStats[];
+  zones: DeliveryZoneStats[];
+  orders: Order[];
+}
+
+export function computeDeliveryAnalytics(orders: Order[]): DeliveryAnalyticsSummary {
+  const deliveryOrders = orders.filter(
+    (o) => o.orderType === 'delivery' && o.status !== 'voided' && o.status !== 'refunded'
+  );
+
+  let settledCount = 0;
+  let activeCount = 0;
+  let pendingCount = 0;
+  let outForDeliveryCount = 0;
+  let deliveredCount = 0;
+  let grossSales = 0;
+  let totalDeliveryFees = 0;
+  let allDeliveryFees = 0;
+  let cashCollected = 0;
+  let digitalCollected = 0;
+  let pendingCodTotal = 0;
+  let unsettledCodTotal = 0;
+
+  const riderMap = new Map<string, DeliveryRiderStats>();
+  const zoneMap = new Map<string, DeliveryZoneStats>();
+
+  for (const order of deliveryOrders) {
+    const riderName = (order.deliveryInfo?.riderName || '').trim() || 'Unassigned';
+    const riderPhone = (order.deliveryInfo?.riderPhone || '').trim() || undefined;
+    const zoneName = (order.deliveryInfo?.zone || '').trim() || 'General';
+    const dispatchStatus =
+      order.deliveryInfo?.dispatchStatus ||
+      (order.status === 'settled' ? 'delivered' : 'pending');
+    const isSettled = order.status === 'settled';
+    const isActive = order.status === 'open' || order.status === 'held';
+    const fee = roundMoney(order.deliveryFeeAmount || 0);
+
+    const netCash = isSettled
+      ? Math.max(
+          0,
+          roundMoney(
+            order.payments.filter((p) => p.method === 'cash').reduce((s, p) => s + p.amount, 0) -
+              order.changeDue
+          )
+        )
+      : 0;
+    const digitalAmt = isSettled
+      ? roundMoney(
+          order.payments.filter((p) => p.method !== 'cash').reduce((s, p) => s + p.amount, 0)
+        )
+      : 0;
+    const codDue = !isSettled ? roundMoney(order.grandTotal) : 0;
+    const isCodSettled = Boolean(order.deliveryInfo?.codSettled);
+
+    if (isSettled) {
+      settledCount += 1;
+      grossSales = roundMoney(grossSales + order.grandTotal);
+      totalDeliveryFees = roundMoney(totalDeliveryFees + fee);
+      cashCollected = roundMoney(cashCollected + netCash);
+      digitalCollected = roundMoney(digitalCollected + digitalAmt);
+      if (netCash > 0 && !isCodSettled) {
+        unsettledCodTotal = roundMoney(unsettledCodTotal + netCash);
+      }
+    } else if (isActive) {
+      activeCount += 1;
+      pendingCodTotal = roundMoney(pendingCodTotal + codDue);
+    }
+    allDeliveryFees = roundMoney(allDeliveryFees + fee);
+
+    if (dispatchStatus === 'pending') pendingCount += 1;
+    else if (dispatchStatus === 'out_for_delivery') outForDeliveryCount += 1;
+    else deliveredCount += 1;
+
+    const rStat = riderMap.get(riderName) || {
+      riderName,
+      riderPhone,
+      orderNumbers: [],
+      orderSummaries: [],
+      totalDeliveries: 0,
+      settledDeliveries: 0,
+      activeDeliveries: 0,
+      pendingCount: 0,
+      outForDeliveryCount: 0,
+      deliveredCount: 0,
+      totalSales: 0,
+      totalDeliveryCharges: 0,
+      allDeliveryCharges: 0,
+      cashCollected: 0,
+      digitalCollected: 0,
+      pendingCodTotal: 0,
+      unsettledCodCount: 0,
+      unsettledCodTotal: 0,
+      settledCodTotal: 0,
+      avgTicket: 0,
+    };
+
+    if (!rStat.riderPhone && riderPhone) {
+      rStat.riderPhone = riderPhone;
+    }
+
+    rStat.orderNumbers.push(order.orderNumber);
+    rStat.orderSummaries.push({
+      id: order.id,
+      orderNumber: order.orderNumber,
+      tokenNumber: order.tokenNumber,
+      customerName: order.deliveryInfo?.customerName || order.customerName || 'Guest',
+      zone: order.deliveryInfo?.zone,
+      deliveryFee: fee,
+      grandTotal: order.grandTotal,
+      dispatchStatus,
+      createdAt: order.createdAt,
+    });
+    rStat.totalDeliveries += 1;
+    if (isSettled) {
+      rStat.settledDeliveries += 1;
+      rStat.totalSales = roundMoney(rStat.totalSales + order.grandTotal);
+      rStat.totalDeliveryCharges = roundMoney(rStat.totalDeliveryCharges + fee);
+      rStat.cashCollected = roundMoney(rStat.cashCollected + netCash);
+      rStat.digitalCollected = roundMoney(rStat.digitalCollected + digitalAmt);
+      if (netCash > 0) {
+        if (isCodSettled) {
+          rStat.settledCodTotal = roundMoney(rStat.settledCodTotal + netCash);
+        } else {
+          rStat.unsettledCodCount += 1;
+          rStat.unsettledCodTotal = roundMoney(rStat.unsettledCodTotal + netCash);
+        }
+      }
+    } else if (isActive) {
+      rStat.activeDeliveries += 1;
+      rStat.pendingCodTotal = roundMoney(rStat.pendingCodTotal + codDue);
+    }
+    rStat.allDeliveryCharges = roundMoney(rStat.allDeliveryCharges + fee);
+
+    if (dispatchStatus === 'pending') rStat.pendingCount += 1;
+    else if (dispatchStatus === 'out_for_delivery') rStat.outForDeliveryCount += 1;
+    else rStat.deliveredCount += 1;
+
+    rStat.avgTicket =
+      rStat.settledDeliveries > 0 ? roundMoney(rStat.totalSales / rStat.settledDeliveries) : 0;
+    riderMap.set(riderName, rStat);
+
+    const zStat = zoneMap.get(zoneName) || {
+      zone: zoneName,
+      count: 0,
+      revenue: 0,
+      deliveryFees: 0,
+    };
+    zStat.count += 1;
+    if (isSettled) {
+      zStat.revenue = roundMoney(zStat.revenue + order.grandTotal);
+    }
+    zStat.deliveryFees = roundMoney(zStat.deliveryFees + fee);
+    zoneMap.set(zoneName, zStat);
+  }
+
+  const riders = Array.from(riderMap.values()).sort((a, b) => {
+    if (a.riderName === 'Unassigned' && b.riderName !== 'Unassigned') return 1;
+    if (b.riderName === 'Unassigned' && a.riderName !== 'Unassigned') return -1;
+    if (b.totalDeliveries !== a.totalDeliveries) return b.totalDeliveries - a.totalDeliveries;
+    return b.totalSales - a.totalSales;
+  });
+
+  const zones = Array.from(zoneMap.values()).sort((a, b) => {
+    if (b.count !== a.count) return b.count - a.count;
+    return b.revenue - a.revenue;
+  });
+
+  return {
+    totalOrders: deliveryOrders.length,
+    settledCount,
+    activeCount,
+    pendingCount,
+    outForDeliveryCount,
+    deliveredCount,
+    grossSales,
+    totalDeliveryFees,
+    allDeliveryFees,
+    avgTicket: settledCount > 0 ? roundMoney(grossSales / settledCount) : 0,
+    cashCollected,
+    digitalCollected,
+    pendingCodTotal,
+    unsettledCodTotal,
+    riders,
+    zones,
+    orders: deliveryOrders,
+  };
+}
+
 export function toLocalDateKey(dateInput: Date | string = new Date()): string {
   const d = typeof dateInput === 'string' ? new Date(dateInput) : dateInput;
   if (Number.isNaN(d.getTime())) return '';
@@ -461,6 +821,80 @@ export function toLocalDateKey(dateInput: Date | string = new Date()): string {
   const m = String(d.getMonth() + 1).padStart(2, '0');
   const day = String(d.getDate()).padStart(2, '0');
   return `${y}-${m}-${day}`;
+}
+
+export function parseTimeHmToMinutes(hhmm?: string): number | null {
+  if (!hhmm || !/^\d{1,2}:\d{2}$/.test(hhmm.trim())) return null;
+  const [hStr, mStr] = hhmm.trim().split(':');
+  const h = Number(hStr);
+  const m = Number(mStr);
+  if (Number.isNaN(h) || Number.isNaN(m) || h < 0 || h > 23 || m < 0 || m > 59) return null;
+  return h * 60 + m;
+}
+
+export function formatTimeHm12h(hhmm?: string): string {
+  const mins = parseTimeHmToMinutes(hhmm);
+  if (mins === null) return '';
+  const h24 = Math.floor(mins / 60);
+  const m = mins % 60;
+  const ampm = h24 >= 12 ? 'PM' : 'AM';
+  const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+  return `${h12}:${String(m).padStart(2, '0')} ${ampm}`;
+}
+
+/**
+ * Returns the minute-of-day cutoff (0..1439) at which a Business Day rolls over.
+ * For overnight shops (e.g. opening 16:00, closing 04:00 next calendar day), the cutoff sits
+ * safely in the closed gap between closingTime and openingTime (10:00 AM for 4 PM -> 4 AM) so
+ * both 4:00 PM Day N and 4:00 AM (+ slight late close) Day N+1 belong strictly to Business Day N.
+ */
+export function getBusinessRolloverMinutes(
+  shop?: Pick<ShopConfig, 'openingTime' | 'closingTime'>
+): number {
+  if (!shop?.openingTime || !shop?.closingTime) return 0;
+  const openM = parseTimeHmToMinutes(shop.openingTime);
+  const closeM = parseTimeHmToMinutes(shop.closingTime);
+  if (openM === null || closeM === null || openM === closeM) return 0;
+  if (closeM < openM) {
+    // Overnight window: e.g. 16:00 (960) -> 04:00 (240)
+    const gap = openM - closeM;
+    return gap >= 120 ? Math.floor((closeM + openM) / 2) : closeM;
+  }
+  return 0;
+}
+
+export function getBusinessDayWindowLabel(
+  shop?: Pick<ShopConfig, 'openingTime' | 'closingTime'>
+): string {
+  if (shop?.openingTime && shop?.closingTime) {
+    const oLabel = formatTimeHm12h(shop.openingTime);
+    const cLabel = formatTimeHm12h(shop.closingTime);
+    if (oLabel && cLabel) {
+      const overnight = getBusinessRolloverMinutes(shop) > 0;
+      return overnight
+        ? `${oLabel} → ${cLabel} (Same 1 Business Day)`
+        : `${oLabel} → ${cLabel}`;
+    }
+  }
+  return '12:00 AM → 11:59 PM (Standard Day)';
+}
+
+export function getBusinessDateKey(
+  dateInput: Date | string = new Date(),
+  shop?: Pick<ShopConfig, 'openingTime' | 'closingTime'>
+): string {
+  const d = typeof dateInput === 'string' ? new Date(dateInput) : dateInput;
+  if (Number.isNaN(d.getTime())) return '';
+  const rollover = getBusinessRolloverMinutes(shop);
+  if (rollover <= 0) return toLocalDateKey(d);
+  const shifted = new Date(d.getTime() - rollover * 60000);
+  return toLocalDateKey(shifted);
+}
+
+export function getPreviousBusinessDateKey(businessDateKey: string): string {
+  const [y, m, d] = businessDateKey.split('-').map(Number);
+  if (!y || !m || !d) return toLocalDateKey(new Date(Date.now() - 86400000));
+  return toLocalDateKey(new Date(y, m - 1, d - 1));
 }
 
 export function parseLocalDateBounds(
@@ -485,13 +919,41 @@ export function parseLocalDateBounds(
   return { startMs, endMs };
 }
 
+export function parseBusinessDateBounds(
+  startDateStr?: string,
+  endDateStr?: string,
+  shop?: Pick<ShopConfig, 'openingTime' | 'closingTime'>
+): { startMs: number | null; endMs: number | null } {
+  const rollover = getBusinessRolloverMinutes(shop);
+  if (rollover <= 0) {
+    return parseLocalDateBounds(startDateStr, endDateStr);
+  }
+  const parsePart = (str: string | undefined, endOfDay: boolean): number | null => {
+    if (!str || !/^\d{4}-\d{2}-\d{2}$/.test(str)) return null;
+    const [y, m, d] = str.split('-').map(Number);
+    const dt = endOfDay
+      ? new Date(y, m - 1, d + 1, 0, rollover, 0, -1)
+      : new Date(y, m - 1, d, 0, rollover, 0, 0);
+    return Number.isNaN(dt.getTime()) ? null : dt.getTime();
+  };
+
+  let startMs = parsePart(startDateStr, false);
+  let endMs = parsePart(endDateStr, true);
+  if (startMs !== null && endMs !== null && startMs > endMs) {
+    startMs = parsePart(endDateStr, false);
+    endMs = parsePart(startDateStr, true);
+  }
+  return { startMs, endMs };
+}
+
 export function filterRecordsByDateRange<T>(
   items: T[],
   getDateIso: (item: T) => string,
   startDateStr?: string,
-  endDateStr?: string
+  endDateStr?: string,
+  shop?: Pick<ShopConfig, 'openingTime' | 'closingTime'>
 ): T[] {
-  const { startMs, endMs } = parseLocalDateBounds(startDateStr, endDateStr);
+  const { startMs, endMs } = parseBusinessDateBounds(startDateStr, endDateStr, shop);
   if (startMs === null && endMs === null) return items;
 
   return items.filter((item) => {
@@ -538,32 +1000,37 @@ export function computeCustomRangeBreakdown(
   orders: Order[],
   expenses: ExpenseEntry[],
   startDateStr?: string,
-  endDateStr?: string
+  endDateStr?: string,
+  shop?: Pick<ShopConfig, 'openingTime' | 'closingTime'>
 ): CustomRangeBreakdown {
   const scopedOrders = filterRecordsByDateRange(
     orders,
     (o) => o.settledAt || o.createdAt,
     startDateStr,
-    endDateStr
+    endDateStr,
+    shop
   );
   const scopedExpenses = filterRecordsByDateRange(
     expenses,
     (e) => e.createdAt,
     startDateStr,
-    endDateStr
+    endDateStr,
+    shop
   );
 
   const dayMap = new Map<string, DailyTrendPoint>();
-  const { startMs, endMs } = parseLocalDateBounds(startDateStr, endDateStr);
+  const { startMs, endMs } = parseBusinessDateBounds(startDateStr, endDateStr, shop);
   if (startMs !== null && endMs !== null) {
-    const startDt = new Date(startMs);
-    const endDt = new Date(endMs);
-    const startMidnight = new Date(startDt.getFullYear(), startDt.getMonth(), startDt.getDate()).getTime();
-    const endMidnight = new Date(endDt.getFullYear(), endDt.getMonth(), endDt.getDate()).getTime();
+    const startKey = getBusinessDateKey(new Date(startMs), shop);
+    const endKey = getBusinessDateKey(new Date(endMs), shop);
+    const [sy, sm, sd] = startKey.split('-').map(Number);
+    const [ey, em, ed] = endKey.split('-').map(Number);
+    const startMidnight = new Date(sy, sm - 1, sd).getTime();
+    const endMidnight = new Date(ey, em - 1, ed).getTime();
     const dayCount = Math.round((endMidnight - startMidnight) / 86400000);
     if (dayCount >= 0 && dayCount <= 31) {
       for (let i = 0; i <= dayCount; i++) {
-        const cur = new Date(startDt.getFullYear(), startDt.getMonth(), startDt.getDate() + i);
+        const cur = new Date(sy, sm - 1, sd + i);
         const key = toLocalDateKey(cur);
         dayMap.set(key, {
           dateKey: key,
@@ -587,7 +1054,7 @@ export function computeCustomRangeBreakdown(
     taxCollected = roundMoney(taxCollected + ord.taxTotal);
     discountTotal = roundMoney(discountTotal + ord.discountTotal);
 
-    const key = toLocalDateKey(ord.settledAt || ord.createdAt);
+    const key = getBusinessDateKey(ord.settledAt || ord.createdAt, shop);
     if (key) {
       const existing = dayMap.get(key) || {
         dateKey: key,
@@ -615,7 +1082,7 @@ export function computeCustomRangeBreakdown(
   let filteredExpensesTotal = 0;
   for (const exp of scopedExpenses) {
     filteredExpensesTotal = roundMoney(filteredExpensesTotal + exp.amount);
-    const key = toLocalDateKey(exp.createdAt);
+    const key = getBusinessDateKey(exp.createdAt, shop);
     if (key) {
       const existing = dayMap.get(key) || {
         dateKey: key,
@@ -696,14 +1163,14 @@ export function computeDailyExecutiveComparison(
   orders: Order[],
   expenses: ExpenseEntry[],
   menuItems: MenuItem[],
-  todayDateKey = toLocalDateKey(new Date()),
-  yesterdayDateKey?: string
+  todayDateKey?: string,
+  yesterdayDateKey?: string,
+  shop?: Pick<ShopConfig, 'openingTime' | 'closingTime'>
 ): DailyExecutiveComparison {
+  const resolvedToday = todayDateKey || getBusinessDateKey(new Date(), shop);
   const resolveYesterday = (): string => {
     if (yesterdayDateKey) return yesterdayDateKey;
-    const [y, m, d] = todayDateKey.split('-').map(Number);
-    if (!y || !m || !d) return toLocalDateKey(new Date(Date.now() - 86400000));
-    return toLocalDateKey(new Date(y, m - 1, d - 1));
+    return getPreviousBusinessDateKey(resolvedToday);
   };
   const yestKey = resolveYesterday();
   const costMap = new Map<string, number>();
@@ -718,9 +1185,16 @@ export function computeDailyExecutiveComparison(
       orders,
       (o) => o.settledAt || o.createdAt,
       dayKey,
-      dayKey
+      dayKey,
+      shop
     );
-    const dayExpenses = filterRecordsByDateRange(expenses, (e) => e.createdAt, dayKey, dayKey);
+    const dayExpenses = filterRecordsByDateRange(
+      expenses,
+      (e) => e.createdAt,
+      dayKey,
+      dayKey,
+      shop
+    );
 
     let revenue = 0;
     let estimatedCogs = 0;
@@ -858,7 +1332,7 @@ export function computeDailyExecutiveComparison(
     };
   };
 
-  const today = computeForDay(todayDateKey);
+  const today = computeForDay(resolvedToday);
   const yesterday = computeForDay(yestKey);
 
   return {
@@ -887,6 +1361,8 @@ export function formatOrdersCsv(orders: Order[]): string {
     'Discount',
     'ServiceCharge',
     'DeliveryFee',
+    'Rider',
+    'DispatchStatus',
     'Tip',
     'Tax',
     'GrandTotal',
@@ -916,6 +1392,8 @@ export function formatOrdersCsv(orders: Order[]): string {
       o.discountTotal,
       o.serviceChargeAmount || 0,
       o.deliveryFeeAmount || 0,
+      escape(o.deliveryInfo?.riderName || ''),
+      escape(o.deliveryInfo?.dispatchStatus || (o.orderType === 'delivery' && o.status === 'settled' ? 'delivered' : '')),
       o.tipAmount || 0,
       o.taxTotal,
       o.grandTotal,
@@ -1049,6 +1527,72 @@ export function getKdsUrgencyLevel(
   return { elapsedMinutes, level: 'emerald', label: `${elapsedMinutes}m` };
 }
 
+export function getKdsAutoServeCountdown(
+  createdAtIso: string,
+  autoServeMinutes = 40,
+  nowMs = Date.now()
+): { remainingMinutes: number; isDue: boolean; label: string } {
+  if (!autoServeMinutes || autoServeMinutes <= 0) {
+    return { remainingMinutes: 0, isDue: false, label: 'Manual serve' };
+  }
+  const createdMs = new Date(createdAtIso).getTime();
+  if (Number.isNaN(createdMs)) {
+    return { remainingMinutes: autoServeMinutes, isDue: false, label: `Auto-serves in ${autoServeMinutes}m` };
+  }
+  const elapsedMs = Math.max(0, nowMs - createdMs);
+  const thresholdMs = autoServeMinutes * 60000;
+  const remainingMs = Math.max(0, thresholdMs - elapsedMs);
+  const remainingMinutes = Math.ceil(remainingMs / 60000);
+  const isDue = elapsedMs >= thresholdMs;
+  return {
+    remainingMinutes,
+    isDue,
+    label: isDue ? 'Auto-serving now' : `Auto-serves in ${remainingMinutes}m`,
+  };
+}
+
+export function applyKdsAutoServeSweep(
+  tickets: KdsTicket[],
+  autoServeMinutes = 40,
+  nowMs = Date.now()
+): { tickets: KdsTicket[]; changed: boolean; autoServedCount: number; autoServedOrders: string[] } {
+  if (!autoServeMinutes || autoServeMinutes <= 0 || tickets.length === 0) {
+    return { tickets, changed: false, autoServedCount: 0, autoServedOrders: [] };
+  }
+  const thresholdMs = autoServeMinutes * 60000;
+  const servedIso = new Date(nowMs).toISOString();
+  let changed = false;
+  let autoServedCount = 0;
+  const autoServedOrders: string[] = [];
+
+  const nextTickets = tickets.map((t) => {
+    if (t.status === 'served') return t;
+    const createdMs = new Date(t.createdAt).getTime();
+    if (Number.isNaN(createdMs) || nowMs - createdMs < thresholdMs) {
+      return t;
+    }
+    changed = true;
+    autoServedCount += 1;
+    if (!autoServedOrders.includes(t.orderNumber)) {
+      autoServedOrders.push(t.orderNumber);
+    }
+    return {
+      ...t,
+      status: 'served' as const,
+      servedAt: servedIso,
+      autoServed: true,
+      items: t.items.map((it) => ({ ...it, kdsChecked: true })),
+    };
+  });
+
+  return {
+    tickets: changed ? nextTickets : tickets,
+    changed,
+    autoServedCount,
+    autoServedOrders,
+  };
+}
+
 export function formatCustomerReceiptText(
   order: Order,
   shop: ShopConfig,
@@ -1139,14 +1683,64 @@ export function formatCustomerReceiptText(
         : 'COUNTER'
     )
   );
+  const custDisplay = order.deliveryInfo?.customerName || order.customerName || '';
+  const custPhone = (order.deliveryInfo?.phone || order.customerPhone || '').trim();
   out.push(
     ...lr(
       `CASHIER: ${cashierName}`,
-      order.customerName ? `GUEST: ${order.customerName}` : ''
+      custDisplay ? `GUEST: ${custDisplay}` : ''
     )
   );
-  if (order.deliveryInfo?.address) {
-    out.push(...wrapWords(`DELIVERY: ${order.deliveryInfo.address}`, safeWidth));
+  if (custPhone && order.orderType !== 'delivery') {
+    out.push(...wrapWords(`CUST TEL: ${custPhone}`, safeWidth));
+  }
+  if (order.orderType === 'delivery' || order.deliveryInfo) {
+    out.push(line);
+    out.push(...centerLines('DELIVERY DETAILS'));
+    if (custDisplay) {
+      out.push(...wrapWords(`CUSTOMER: ${custDisplay}`, safeWidth));
+    }
+    if (custPhone) {
+      out.push(...wrapWords(`CUST TEL: ${custPhone}`, safeWidth));
+    }
+    if (order.deliveryInfo?.address) {
+      out.push(...wrapWords(`ADDRESS: ${order.deliveryInfo.address}`, safeWidth));
+    }
+    if (order.deliveryInfo?.landmark) {
+      out.push(...wrapWords(`LANDMARK: ${order.deliveryInfo.landmark}`, safeWidth));
+    }
+    if (order.deliveryInfo?.zone) {
+      out.push(...wrapWords(`ZONE/AREA: ${order.deliveryInfo.zone}`, safeWidth));
+    }
+    if (order.deliveryInfo?.deliveryPriority === 'scheduled' && order.deliveryInfo.scheduledTime) {
+      out.push(...wrapWords(`SCHEDULED: ${order.deliveryInfo.scheduledTime}`, safeWidth));
+    }
+    if (order.deliveryInfo?.deliveryInstructions) {
+      out.push(...wrapWords(`DROP NOTE: ${order.deliveryInfo.deliveryInstructions}`, safeWidth));
+    }
+    if (order.deliveryInfo?.riderName) {
+      out.push(...wrapWords(`RIDER: ${order.deliveryInfo.riderName}`, safeWidth));
+    }
+    if (order.deliveryInfo?.riderPhone) {
+      out.push(...wrapWords(`RIDER TEL: ${order.deliveryInfo.riderPhone}`, safeWidth));
+    }
+    if (order.deliveryInfo?.dispatchStatus) {
+      out.push(
+        ...wrapWords(
+          `STATUS: ${order.deliveryInfo.dispatchStatus.replace(/_/g, ' ').toUpperCase()}`,
+          safeWidth
+        )
+      );
+    }
+    const isPaidDelivery = order.status === 'settled' && order.payments.length > 0;
+    out.push(
+      ...wrapWords(
+        isPaidDelivery
+          ? `PAYMENT: PAID IN FULL`
+          : `COD DUE: ${formatMoney(order.grandTotal, shop.currency)}`,
+        safeWidth
+      )
+    );
   }
   if (order.orderNote) out.push(...wrapWords(`NOTE: ${order.orderNote}`, safeWidth));
   out.push(line);
@@ -1209,6 +1803,11 @@ export function formatCustomerReceiptText(
     out.push(...lr('Staff Tip', formatMoney(order.tipAmount || 0, shop.currency)));
   }
   out.push(...lr(`Tax (${shop.taxRate}% ${shop.taxMode})`, formatMoney(order.taxTotal, shop.currency)));
+  if (order.roundOffAmount && Math.abs(order.roundOffAmount) > 0.0001) {
+    const delta = order.roundOffAmount;
+    const signedRoundOff = `${delta > 0 ? '+' : '-'}${formatMoney(Math.abs(delta), shop.currency)}`;
+    out.push(...lr('Round Off', signedRoundOff));
+  }
   out.push(dblLine);
   out.push(...lr('GRAND TOTAL', formatMoney(order.grandTotal, shop.currency)));
   out.push(dblLine);
@@ -1242,7 +1841,6 @@ export function formatCustomerReceiptText(
   }
   const partnerDomain = (shop.billPartnerDomain || 'trivoxsolutions.online').trim();
   out.push(...centerLines(`Partner: ${partnerDomain}`));
-  out.push(...centerLines(`Shop ID: ${shop.shop_id}`));
   return out.join('\n');
 }
 
@@ -1311,6 +1909,20 @@ export function formatWhatsAppInvoice(order: Order, shop: ShopConfig): string {
     shop.website ||
     (shop.websiteSlug ? `pos-web/${shop.websiteSlug}` : '');
   const partnerDomain = (shop.billPartnerDomain || 'trivoxsolutions.online').trim();
+  const custDisplay = order.deliveryInfo?.customerName || order.customerName;
+  const custPhone = order.deliveryInfo?.phone || order.customerPhone;
+  if (order.orderType === 'delivery' || order.deliveryInfo || custPhone) {
+    lines.push('------------------------');
+    if (order.orderType === 'delivery') lines.push('*Delivery Details:*');
+    if (custDisplay) lines.push(`Customer: ${custDisplay}`);
+    if (custPhone) lines.push(`Phone: ${custPhone}`);
+    if (order.deliveryInfo?.address) {
+      lines.push(`Address: ${order.deliveryInfo.address}${order.deliveryInfo.zone ? ` (${order.deliveryInfo.zone})` : ''}`);
+    }
+    if (order.deliveryInfo?.riderName) {
+      lines.push(`Rider: ${order.deliveryInfo.riderName}${order.deliveryInfo.riderPhone ? ` (${order.deliveryInfo.riderPhone})` : ''}`);
+    }
+  }
   if (domainText) {
     const cleanUrl = domainText.startsWith('http') ? domainText : `https://${domainText}`;
     lines.push(`Order Online: ${cleanUrl}`);
@@ -1318,6 +1930,498 @@ export function formatWhatsAppInvoice(order: Order, shop: ShopConfig): string {
   lines.push(`Partner: ${partnerDomain}`);
   if (shop.receiptFooter) lines.push(`\n_${shop.receiptFooter}_`);
   return lines.join('\n');
+}
+
+function createThermalLineHelper(width = 42) {
+  const requestedWidth = Math.max(30, width);
+  const safeWidth =
+    requestedWidth <= 32 ? 30 : requestedWidth === 42 ? 40 : requestedWidth - 2;
+  const line = '-'.repeat(safeWidth);
+  const dblLine = '='.repeat(safeWidth);
+
+  const wrapWords = (txt: string, maxLen = safeWidth): string[] => {
+    const clean = (txt || '').trim();
+    if (!clean) return [];
+    const words = clean.split(/\s+/);
+    const lines: string[] = [];
+    let current = '';
+    for (const word of words) {
+      if (!current) {
+        current = word.slice(0, maxLen);
+      } else if (current.length + 1 + word.length <= maxLen) {
+        current += ` ${word}`;
+      } else {
+        lines.push(current);
+        current = word.slice(0, maxLen);
+      }
+    }
+    if (current) lines.push(current);
+    return lines;
+  };
+
+  const centerLines = (txt: string): string[] =>
+    wrapWords(txt, safeWidth).map((chunk) => {
+      const pad = Math.max(0, Math.floor((safeWidth - chunk.length) / 2));
+      return ' '.repeat(pad) + chunk;
+    });
+
+  const lr = (left: string, right: string): string[] => {
+    const cleanL = (left || '').trim();
+    const cleanR = (right || '').trim();
+    if (!cleanR) return wrapWords(cleanL, safeWidth);
+    if (cleanL.length + 1 + cleanR.length <= safeWidth) {
+      const gap = safeWidth - cleanL.length - cleanR.length;
+      return [`${cleanL}${' '.repeat(gap)}${cleanR}`];
+    }
+    return [
+      cleanL.slice(0, safeWidth),
+      `${' '.repeat(Math.max(0, safeWidth - cleanR.length))}${cleanR.slice(0, safeWidth)}`,
+    ];
+  };
+
+  return { safeWidth, line, dblLine, wrapWords, centerLines, lr };
+}
+
+export function formatDeliveryDispatchSlipText(
+  order: Order,
+  shop: ShopConfig,
+  width = 42
+): string {
+  const { safeWidth, line, dblLine, wrapWords, centerLines, lr } = createThermalLineHelper(width);
+  const out: string[] = [];
+
+  out.push(...centerLines(shop.name.toUpperCase()));
+  out.push(...centerLines(`${shop.branch} · ${shop.city}`));
+  out.push(dblLine);
+  out.push(...centerLines('*** RIDER DISPATCH SLIP ***'));
+  out.push(...centerLines(`TOKEN #${String(order.tokenNumber).padStart(3, '0')}`));
+  out.push(line);
+
+  const rider = (order.deliveryInfo?.riderName || '').trim() || 'Unassigned';
+  const dispatchStatus = (order.deliveryInfo?.dispatchStatus || 'pending')
+    .replace(/_/g, ' ')
+    .toUpperCase();
+  const timeStr = new Date(order.settledAt || order.createdAt).toLocaleString([], {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+
+  out.push(...lr(`ORDER: ${order.orderNumber}`, timeStr));
+  out.push(...lr(`RIDER: ${rider}`, dispatchStatus));
+  if (order.deliveryInfo?.riderPhone) {
+    out.push(...wrapWords(`RIDER TEL: ${order.deliveryInfo.riderPhone}`, safeWidth));
+  }
+  out.push(line);
+  out.push(...wrapWords(`CUSTOMER: ${order.deliveryInfo?.customerName || order.customerName || 'Guest'}`, safeWidth));
+  const custPhone = order.deliveryInfo?.phone || order.customerPhone;
+  if (custPhone) out.push(...wrapWords(`PHONE: ${custPhone}`, safeWidth));
+  if (order.deliveryInfo?.zone) out.push(...wrapWords(`AREA/ZONE: ${order.deliveryInfo.zone}`, safeWidth));
+  if (order.deliveryInfo?.address) out.push(...wrapWords(`ADDRESS: ${order.deliveryInfo.address}`, safeWidth));
+  if (order.deliveryInfo?.landmark) out.push(...wrapWords(`LANDMARK: ${order.deliveryInfo.landmark}`, safeWidth));
+  if (order.deliveryInfo?.deliveryPriority === 'scheduled' && order.deliveryInfo.scheduledTime) {
+    out.push(...wrapWords(`SCHEDULED FOR: ${order.deliveryInfo.scheduledTime}`, safeWidth));
+  }
+  if (order.deliveryInfo?.deliveryInstructions) {
+    out.push(...wrapWords(`DROP NOTE: ${order.deliveryInfo.deliveryInstructions}`, safeWidth));
+  }
+  if (order.orderNote) out.push(...wrapWords(`NOTE: ${order.orderNote}`, safeWidth));
+
+  out.push(line);
+  out.push('ITEMS:');
+  for (const item of order.items) {
+    const lineTotals = computeItemLineTotals(item);
+    const title = `${item.quantity}x ${item.name}${item.variantName ? ` (${item.variantName})` : ''}`;
+    out.push(...lr(title, formatMoney(lineTotals.netLine, shop.currency)));
+    if (item.modifiers.length > 0) {
+      out.push(...wrapWords(`  + ${item.modifiers.map((m) => m.name).join(', ')}`, safeWidth));
+    }
+    if (item.kitchenNote) {
+      out.push(...wrapWords(`  Note: ${item.kitchenNote}`, safeWidth));
+    }
+  }
+
+  out.push(line);
+  out.push(...lr('Subtotal', formatMoney(order.subtotal, shop.currency)));
+  if (order.discountTotal > 0) {
+    out.push(...lr('Discount', `-${formatMoney(order.discountTotal, shop.currency)}`));
+  }
+  if ((order.deliveryFeeAmount || 0) > 0) {
+    out.push(...lr('Delivery Charge', formatMoney(order.deliveryFeeAmount || 0, shop.currency)));
+  }
+  if (order.taxTotal > 0) {
+    out.push(...lr('Tax', formatMoney(order.taxTotal, shop.currency)));
+  }
+  out.push(dblLine);
+  out.push(...lr('ORDER TOTAL', formatMoney(order.grandTotal, shop.currency)));
+  out.push(dblLine);
+
+  const paidAmt = roundMoney(order.payments.reduce((s, p) => s + p.amount, 0));
+  if (order.status === 'settled' && paidAmt > 0) {
+    const methods = order.payments.map((p) => p.method.toUpperCase()).join('+');
+    out.push(...centerLines(`PAID (${methods}) - NO CASH DUE`));
+  } else {
+    out.push(...centerLines(`COLLECT CASH (COD): ${formatMoney(order.grandTotal, shop.currency)}`));
+  }
+  out.push(...centerLines(`Tel: ${shop.phone}`));
+  return out.join('\n');
+}
+
+export function formatDeliveryAnalyticsReportText(
+  shop: ShopConfig,
+  orders: Order[],
+  periodLabel: string,
+  width = 42,
+  riderFilter?: string
+): string {
+  const { safeWidth, line, dblLine, wrapWords, centerLines, lr } = createThermalLineHelper(width);
+  const filteredByRider = riderFilter
+    ? orders.filter(
+        (o) =>
+          o.orderType === 'delivery' &&
+          ((o.deliveryInfo?.riderName || '').trim() || 'Unassigned') === riderFilter
+      )
+    : orders;
+  const summary = computeDeliveryAnalytics(filteredByRider);
+  const out: string[] = [];
+
+  out.push(...centerLines(shop.name.toUpperCase()));
+  out.push(...centerLines(`${shop.branch} · ${shop.city}`));
+  out.push(dblLine);
+  out.push(...centerLines('DELIVERY & RIDER ANALYTICS'));
+  out.push(...centerLines(periodLabel));
+  if (riderFilter) {
+    out.push(...centerLines(`RIDER FILTER: ${riderFilter.toUpperCase()}`));
+  }
+  out.push(...centerLines(`Printed: ${new Date().toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}`));
+  out.push(dblLine);
+
+  out.push(...lr('Delivery Orders', String(summary.totalOrders)));
+  out.push(...lr('Settled / Active', `${summary.settledCount} / ${summary.activeCount}`));
+  out.push(
+    ...lr(
+      'Pend / Out / Done',
+      `${summary.pendingCount}/${summary.outForDeliveryCount}/${summary.deliveredCount}`
+    )
+  );
+  out.push(...lr('Delivery Sales', formatMoney(summary.grossSales, shop.currency)));
+  out.push(...lr('Delivery Charges', formatMoney(summary.totalDeliveryFees, shop.currency)));
+  out.push(...lr('Avg Delivery Bill', formatMoney(summary.avgTicket, shop.currency)));
+  out.push(...lr('Cash Collected', formatMoney(summary.cashCollected, shop.currency)));
+  out.push(...lr('Digital / Bank', formatMoney(summary.digitalCollected, shop.currency)));
+  if (summary.pendingCodTotal > 0) {
+    out.push(...lr('Open COD Pending', formatMoney(summary.pendingCodTotal, shop.currency)));
+  }
+
+  out.push(dblLine);
+  out.push(...centerLines('DELIVERY BOY SUMMARY'));
+  out.push(line);
+
+  if (summary.riders.length === 0) {
+    out.push(...centerLines('No delivery orders in period'));
+  } else {
+    for (const r of summary.riders) {
+      out.push(...lr(r.riderName.toUpperCase(), `${r.totalDeliveries} deliv`));
+      if (r.riderPhone) {
+        out.push(...wrapWords(`  Phone: ${r.riderPhone}`, safeWidth));
+      }
+      if (r.orderNumbers.length > 0) {
+        out.push(...wrapWords(`  Orders: ${r.orderNumbers.join(', ')}`, safeWidth));
+      }
+      out.push(...lr('  Settled / Active', `${r.settledDeliveries} / ${r.activeDeliveries}`));
+      out.push(...lr('  Sales', formatMoney(r.totalSales, shop.currency)));
+      out.push(...lr('  Deliv Charges', formatMoney(r.totalDeliveryCharges, shop.currency)));
+      out.push(...lr('  Cash / Digital', `${formatMoney(r.cashCollected, shop.currency)}`));
+      if (r.pendingCodTotal > 0) {
+        out.push(...lr('  Open COD Due', formatMoney(r.pendingCodTotal, shop.currency)));
+      }
+      if (r.unsettledCodTotal > 0) {
+        out.push(...lr('  Unsettled COD', formatMoney(r.unsettledCodTotal, shop.currency)));
+      }
+      out.push(line);
+    }
+  }
+
+  if (summary.zones.length > 0 && !(summary.zones.length === 1 && summary.zones[0].zone === 'General')) {
+    out.push(...centerLines('ZONE BREAKDOWN'));
+    out.push(line);
+    for (const z of summary.zones.slice(0, 8)) {
+      out.push(...lr(`${z.zone} (${z.count})`, formatMoney(z.revenue, shop.currency)));
+    }
+    out.push(line);
+  }
+
+  if (summary.orders.length > 0) {
+    out.push(...centerLines(`DELIVERY ORDERS (${Math.min(12, summary.orders.length)}/${summary.orders.length})`));
+    out.push(line);
+    for (const ord of summary.orders.slice(0, 12)) {
+      const rName = (ord.deliveryInfo?.riderName || '').trim() || 'Unassigned';
+      const cust = ord.deliveryInfo?.customerName || ord.customerName || 'Guest';
+      out.push(...lr(`${ord.orderNumber} #${String(ord.tokenNumber).padStart(3, '0')}`, formatMoney(ord.grandTotal, shop.currency)));
+      out.push(...wrapWords(`  ${cust} | Rider: ${rName}`, safeWidth));
+      if ((ord.deliveryFeeAmount || 0) > 0) {
+        out.push(...lr('  Deliv Fee', formatMoney(ord.deliveryFeeAmount || 0, shop.currency)));
+      }
+    }
+    out.push(dblLine);
+  }
+
+  const partnerDomain = (shop.billPartnerDomain || 'trivoxsolutions.online').trim();
+  out.push(...centerLines(`Partner: ${partnerDomain}`));
+  return out.join('\n');
+}
+
+export function formatShiftZReportText(
+  shop: ShopConfig,
+  shift: ShiftSession,
+  financials: ShiftFinancials,
+  width = 42
+): string {
+  const { safeWidth, line, dblLine, wrapWords, centerLines, lr } = createThermalLineHelper(width);
+  const out: string[] = [];
+
+  out.push(...centerLines(shop.name.toUpperCase()));
+  out.push(...centerLines(`${shop.branch} · ${shop.city}`));
+  out.push(dblLine);
+  out.push(...centerLines('SHIFT Z-REPORT & REVENUE'));
+  out.push(...centerLines(shift.status === 'open' ? '*** ACTIVE SHIFT ***' : '*** CLOSED SHIFT ***'));
+  out.push(dblLine);
+
+  const bDayKey = shift.businessDateKey || getBusinessDateKey(shift.openedAt, shop);
+  out.push(...lr('Business Day', bDayKey));
+  if (shift.shiftLabel) {
+    out.push(...lr('Shift', shift.shiftLabel));
+  }
+  if (shift.registerName) {
+    out.push(...lr('Register', shift.registerName));
+  }
+  if (shop.openingTime && shop.closingTime) {
+    out.push(...wrapWords(`Shop Hours: ${getBusinessDayWindowLabel(shop)}`, safeWidth));
+  }
+  out.push(...lr('Opened By', shift.openedByName));
+  out.push(
+    ...lr(
+      'Opened At',
+      new Date(shift.openedAt).toLocaleString([], {
+        month: 'short',
+        day: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+      })
+    )
+  );
+  if (shift.closedAt) {
+    out.push(...lr('Closed By', shift.closedByName || shift.openedByName));
+    out.push(
+      ...lr(
+        'Closed At',
+        new Date(shift.closedAt).toLocaleString([], {
+          month: 'short',
+          day: 'numeric',
+          hour: '2-digit',
+          minute: '2-digit',
+        })
+      )
+    );
+  }
+  out.push(line);
+
+  out.push(...centerLines('OPENING PAYMENTS'));
+  out.push(...lr('Opening Cash Float', formatMoney(shift.openingFloat, shop.currency)));
+  if (shift.openingPayments) {
+    if (shift.openingPayments.bank > 0) {
+      out.push(...lr('Opening Bank Bal', formatMoney(shift.openingPayments.bank, shop.currency)));
+    }
+    if (shift.openingPayments.card > 0) {
+      out.push(...lr('Opening Card Bal', formatMoney(shift.openingPayments.card, shop.currency)));
+    }
+    if (shift.openingPayments.online > 0) {
+      out.push(...lr('Opening Online Bal', formatMoney(shift.openingPayments.online, shop.currency)));
+    }
+  }
+  if (shift.openingNote) {
+    out.push(...wrapWords(`Note: ${shift.openingNote}`, safeWidth));
+  }
+  out.push(line);
+
+  out.push(...centerLines('REVENUE & SALES MIX'));
+  out.push(...lr('Settled Orders', String(financials.settledOrderCount)));
+  out.push(...lr('Voided Orders', String(financials.voidedOrderCount)));
+  out.push(...lr('Cash Sales', formatMoney(financials.cashSales, shop.currency)));
+  out.push(...lr('Card / POS Sales', formatMoney(financials.cardSales, shop.currency)));
+  out.push(...lr('Bank Transfer', formatMoney(financials.bankSales, shop.currency)));
+  out.push(...lr('Online / Raast', formatMoney(financials.onlineSales, shop.currency)));
+  if (financials.deliveryFees > 0) {
+    out.push(...lr('Delivery Charges', formatMoney(financials.deliveryFees, shop.currency)));
+  }
+  if (financials.discountsGiven > 0) {
+    out.push(...lr('Discounts Given', formatMoney(financials.discountsGiven, shop.currency)));
+  }
+  out.push(...lr('Tax Collected', formatMoney(financials.taxCollected, shop.currency)));
+  out.push(dblLine);
+  out.push(...lr('TOTAL REVENUE', formatMoney(financials.grossSales, shop.currency)));
+  out.push(dblLine);
+
+  out.push(...lr('Drawer Expenses', formatMoney(financials.drawerExpenses, shop.currency)));
+  out.push(...lr('Total Expenses', formatMoney(financials.totalExpenses, shop.currency)));
+  if ((financials.cashTopUps || 0) > 0) {
+    out.push(...lr('Cash Top-Ups (In)', formatMoney(financials.cashTopUps, shop.currency)));
+  }
+  out.push(...lr('Cash Payouts (Out)', formatMoney(shift.cashPayouts, shop.currency)));
+  out.push(...lr('NET PROFIT', formatMoney(financials.netProfit, shop.currency)));
+  out.push(line);
+
+  out.push(...centerLines('CASH DRAWER RECONCILIATION'));
+  out.push(...lr('Expected Cash', formatMoney(financials.expectedDrawerCash, shop.currency)));
+  if (typeof shift.countedCash === 'number') {
+    out.push(...lr('Counted Cash', formatMoney(shift.countedCash, shop.currency)));
+    const variance = shift.variance ?? roundMoney(shift.countedCash - financials.expectedDrawerCash);
+    out.push(
+      ...lr(
+        'Variance',
+        `${variance >= 0 ? '+' : '-'}${formatMoney(Math.abs(variance), shop.currency)}`
+      )
+    );
+  }
+  if (shift.closingNote) {
+    out.push(...wrapWords(`Closing Note: ${shift.closingNote}`, safeWidth));
+  }
+  out.push(dblLine);
+  const partnerDomain = (shop.billPartnerDomain || 'trivoxsolutions.online').trim();
+  out.push(...centerLines(`Partner: ${partnerDomain}`));
+  return out.join('\n');
+}
+
+export function formatTodayBillsSummaryText(
+  shop: ShopConfig,
+  summary: ActiveShiftTodaySummary,
+  width = 42
+): string {
+  const { safeWidth, line, dblLine, wrapWords, centerLines, lr } = createThermalLineHelper(width);
+  const out: string[] = [];
+
+  out.push(...centerLines(shop.name.toUpperCase()));
+  out.push(...centerLines(`${shop.branch} · ${shop.city}`));
+  out.push(dblLine);
+  out.push(...centerLines('TODAY SHIFT BILLS SUMMARY'));
+  out.push(...lr('Business Day', summary.businessDateKey));
+  if (summary.activeShift?.shiftLabel) {
+    out.push(...lr('Shift', summary.activeShift.shiftLabel));
+  }
+  out.push(...lr('Total Bills', String(summary.billCount)));
+  out.push(...lr('Cash Bills Total', formatMoney(summary.cashTotal, shop.currency)));
+  out.push(...lr('Digital / Bank', formatMoney(summary.digitalTotal, shop.currency)));
+  out.push(dblLine);
+  out.push(...lr('TODAY REVENUE', formatMoney(summary.totalRevenue, shop.currency)));
+  out.push(dblLine);
+
+  for (const ord of summary.todayOrders.slice(0, 35)) {
+    const ch = ord.orderType === 'dine_in' ? 'DI' : ord.orderType === 'delivery' ? 'DL' : 'TA';
+    out.push(...lr(`${ord.orderNumber} (${ch})`, formatMoney(ord.grandTotal, shop.currency)));
+    if (ord.orderType === 'delivery' && ord.deliveryInfo?.riderName) {
+      out.push(...wrapWords(`  Rider: ${ord.deliveryInfo.riderName}`, safeWidth));
+    }
+  }
+  if (summary.todayOrders.length > 35) {
+    out.push(...centerLines(`... +${summary.todayOrders.length - 35} earlier bill(s)`));
+  }
+  out.push(line);
+  out.push(...centerLines(`Printed: ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`));
+  return out.join('\n');
+}
+
+export function formatRiderManifestThermalText(
+  shop: ShopConfig,
+  riderStat: DeliveryRiderStats,
+  orders: Order[],
+  periodLabel: string,
+  width = 42
+): string {
+  const { safeWidth, line, dblLine, wrapWords, centerLines, lr } = createThermalLineHelper(width);
+  const out: string[] = [];
+
+  out.push(...centerLines(shop.name.toUpperCase()));
+  out.push(dblLine);
+  out.push(...centerLines('RIDER DISPATCH MANIFEST'));
+  out.push(...centerLines(periodLabel));
+  out.push(dblLine);
+  out.push(...lr('Rider', riderStat.riderName));
+  if (riderStat.riderPhone) out.push(...lr('Phone', riderStat.riderPhone));
+  out.push(...lr('Total Orders', String(riderStat.totalDeliveries)));
+  out.push(...lr('Delivery Charges', formatMoney(riderStat.allDeliveryCharges, shop.currency)));
+  out.push(...lr('Pending COD', formatMoney(riderStat.pendingCodTotal, shop.currency)));
+  out.push(...lr('Unsettled COD', formatMoney(riderStat.unsettledCodTotal, shop.currency)));
+  out.push(line);
+
+  const riderOrders = orders.filter(
+    (o) =>
+      o.orderType === 'delivery' &&
+      o.status !== 'voided' &&
+      o.status !== 'refunded' &&
+      ((o.deliveryInfo?.riderName || '').trim() || 'Unassigned') === riderStat.riderName
+  );
+  for (const ord of riderOrders) {
+    const cust = ord.deliveryInfo?.customerName || ord.customerName || 'Guest';
+    const ph = ord.deliveryInfo?.phone || ord.customerPhone || '';
+    const st = (ord.deliveryInfo?.dispatchStatus || (ord.status === 'settled' ? 'delivered' : 'pending')).replace(
+      /_/g,
+      ' '
+    );
+    out.push(...lr(`${ord.orderNumber} [${st.toUpperCase()}]`, formatMoney(ord.grandTotal, shop.currency)));
+    out.push(...wrapWords(`  ${cust}${ph ? ` · ${ph}` : ''}`, safeWidth));
+    if (ord.deliveryInfo?.zone || ord.deliveryInfo?.address) {
+      out.push(
+        ...wrapWords(
+          `  ${[ord.deliveryInfo?.zone, ord.deliveryInfo?.address].filter(Boolean).join(' - ')}`,
+          safeWidth
+        )
+      );
+    }
+  }
+  out.push(dblLine);
+  out.push(...lr('TOTAL SALES', formatMoney(riderStat.totalSales, shop.currency)));
+  return out.join('\n');
+}
+
+export function formatDeliveryRiderSettlementSlipText(
+  shop: ShopConfig,
+  riderStat: DeliveryRiderStats,
+  settledBy: string,
+  amountSettled: number,
+  orderCount: number,
+  width = 42
+): string {
+  const { safeWidth, line, dblLine, wrapWords, centerLines, lr } = createThermalLineHelper(width);
+  const out: string[] = [];
+
+  out.push(...centerLines(shop.name.toUpperCase()));
+  out.push(...centerLines(`${shop.branch} · ${shop.city}`));
+  out.push(dblLine);
+  out.push(...centerLines('RIDER COD SETTLEMENT SLIP'));
+  out.push(
+    ...centerLines(
+      new Date().toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+    )
+  );
+  out.push(dblLine);
+  out.push(...lr('Delivery Boy', riderStat.riderName));
+  if (riderStat.riderPhone) out.push(...lr('Rider Phone', riderStat.riderPhone));
+  out.push(...lr('Settled By', settledBy));
+  out.push(line);
+  out.push(...lr('Total Deliveries', String(riderStat.totalDeliveries)));
+  out.push(...lr('Orders Handed Over', String(orderCount)));
+  if (riderStat.orderNumbers.length > 0) {
+    out.push(...wrapWords(`Orders: ${riderStat.orderNumbers.join(', ')}`, safeWidth));
+  }
+  out.push(...lr('Delivery Charges', formatMoney(riderStat.totalDeliveryCharges, shop.currency)));
+  out.push(...lr('Digital / Paid', formatMoney(riderStat.digitalCollected, shop.currency)));
+  out.push(dblLine);
+  out.push(...lr('COD CASH SETTLED', formatMoney(amountSettled, shop.currency)));
+  out.push(dblLine);
+  out.push('');
+  out.push(...lr('Rider Sign: _________', 'Cashier: _________'));
+  return out.join('\n');
 }
 
 export function generateEan13Barcode(seedDigits?: string): string {

@@ -1,7 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  Bike,
   CheckCircle2,
+  Clock,
   Coins,
   Eye,
   EyeOff,
@@ -10,6 +12,8 @@ import {
   ImagePlus,
   KeyRound,
   Lock,
+  Plus,
+  QrCode,
   Search,
   Shield,
   Store,
@@ -17,6 +21,7 @@ import {
   UserCheck,
   UserCog,
   UserPlus,
+  Volume2,
   X,
 } from 'lucide-react';
 import type {
@@ -27,10 +32,30 @@ import type {
   StaffUser,
   TaxMode,
 } from '../types/pos';
-import { computeCartTotals, formatMoney } from '../core/posEngine';
-import { playPosBeep } from '../services/soundService';
+import { computeCartTotals, formatMoney, getBusinessDayWindowLabel } from '../core/posEngine';
+import {
+  getPosSoundProfile,
+  getPosSoundVolume,
+  playPosBeep,
+  setPosSoundProfile,
+  setPosSoundVolume,
+  type PosSoundKind,
+} from '../services/soundService';
 import { ProductBarcodeSvg } from './MenuArtwork';
 import { isShopLicenseValid } from '../services/licenseService';
+import {
+  processCustomQrToDataUrl,
+  processLogoToDarkFillDataUrl,
+} from '../utils/thermalImage';
+
+const SOUND_TESTS: Array<{ id: PosSoundKind; label: string }> = [
+  { id: 'scan', label: 'Barcode Scan' },
+  { id: 'add', label: 'Add Item' },
+  { id: 'kot', label: 'Kitchen KOT' },
+  { id: 'settle', label: 'Bill Paid' },
+  { id: 'print', label: 'Thermal Print' },
+  { id: 'web_order', label: 'New Web Order' },
+];
 
 type AdminSection = 'store_logo' | 'tax_loyalty' | 'staff_security' | 'security_audit';
 
@@ -60,41 +85,6 @@ const ROLE_AVATAR_STYLES: Record<StaffRole, string> = {
   kitchen: 'btn-3d-dark',
 };
 
-async function resizeLogoImageToDataUrl(file: File): Promise<string> {
-  if (!file.type.startsWith('image/')) {
-    throw new Error('Please choose a valid image file (PNG, JPG, WebP, or SVG).');
-  }
-  const readerUrl = await new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result || ''));
-    reader.onerror = () => reject(new Error('Failed to read image file.'));
-    reader.readAsDataURL(file);
-  });
-
-  return await new Promise<string>((resolve, reject) => {
-    const img = new Image();
-    img.onload = () => {
-      const maxDim = 240;
-      const scale = Math.min(1, maxDim / Math.max(img.width || maxDim, img.height || maxDim));
-      const w = Math.max(32, Math.round((img.width || maxDim) * scale));
-      const h = Math.max(32, Math.round((img.height || maxDim) * scale));
-      const canvas = document.createElement('canvas');
-      canvas.width = w;
-      canvas.height = h;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) {
-        resolve(readerUrl);
-        return;
-      }
-      ctx.clearRect(0, 0, w, h);
-      ctx.drawImage(img, 0, 0, w, h);
-      resolve(canvas.toDataURL('image/png', 0.92));
-    };
-    img.onerror = () => reject(new Error('Could not decode the selected logo image.'));
-    img.src = readerUrl;
-  });
-}
-
 export const SettingsUsersView: React.FC<SettingsUsersViewProps> = ({
   shop,
   users,
@@ -111,6 +101,7 @@ export const SettingsUsersView: React.FC<SettingsUsersViewProps> = ({
   const [savedNotice, setSavedNotice] = useState('');
   const [errorNotice, setErrorNotice] = useState('');
   const logoInputRef = useRef<HTMLInputElement | null>(null);
+  const qrInputRef = useRef<HTMLInputElement | null>(null);
 
   // Staff directory state
   const [staffSearch, setStaffSearch] = useState('');
@@ -130,6 +121,18 @@ export const SettingsUsersView: React.FC<SettingsUsersViewProps> = ({
   // Audit log filters
   const [auditSearch, setAuditSearch] = useState('');
   const [auditActionFilter, setAuditActionFilter] = useState<string>('ALL');
+  const [newRiderName, setNewRiderName] = useState('');
+  const [newRiderPhone, setNewRiderPhone] = useState('');
+  const [newRiderCommission, setNewRiderCommission] = useState('');
+  const [newZoneName, setNewZoneName] = useState('');
+  const [newZoneFee, setNewZoneFee] = useState('');
+  const [newZoneEta, setNewZoneEta] = useState('35');
+
+  // Hardware audio settings
+  const [soundProfile, setSoundProfileState] = useState<'modern' | 'classic' | 'chime'>(() =>
+    getPosSoundProfile()
+  );
+  const [soundVolume, setSoundVolumeState] = useState<number>(() => getPosSoundVolume());
 
   useEffect(() => {
     setShopDraft(shop);
@@ -223,7 +226,7 @@ export const SettingsUsersView: React.FC<SettingsUsersViewProps> = ({
     if (!file) return;
     setErrorNotice('');
     try {
-      const dataUrl = await resizeLogoImageToDataUrl(file);
+      const dataUrl = await processLogoToDarkFillDataUrl(file);
       const nextShop: ShopConfig = {
         ...shopDraft,
         logoDataUrl: dataUrl,
@@ -232,7 +235,7 @@ export const SettingsUsersView: React.FC<SettingsUsersViewProps> = ({
       setShopDraft(nextShop);
       onUpdateShop(nextShop);
       playPosBeep('add');
-      showSuccess('Shop logo updated across header, lockscreen, receipts, and A4 reports.');
+      showSuccess('Dark-fill thermal shop logo updated across receipts, lockscreen & reports.');
     } catch (err) {
       playPosBeep('error');
       setErrorNotice(err instanceof Error ? err.message : 'Unable to process logo image.');
@@ -247,6 +250,36 @@ export const SettingsUsersView: React.FC<SettingsUsersViewProps> = ({
     onUpdateShop(nextShop);
     playPosBeep('tap');
     showSuccess('Custom shop logo removed. Monogram emblem restored.');
+  };
+
+  const handleCustomQrUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setErrorNotice('');
+    try {
+      const dataUrl = await processCustomQrToDataUrl(file);
+      const nextShop: ShopConfig = {
+        ...shopDraft,
+        customBillQrImageDataUrl: dataUrl,
+      };
+      setShopDraft(nextShop);
+      onUpdateShop(nextShop);
+      playPosBeep('add');
+      showSuccess('Custom shop QR code uploaded! It will print directly on customer receipts & QR standee.');
+    } catch (err) {
+      playPosBeep('error');
+      setErrorNotice(err instanceof Error ? err.message : 'Unable to process QR code image.');
+    } finally {
+      e.target.value = '';
+    }
+  };
+
+  const handleRemoveCustomQr = () => {
+    const nextShop: ShopConfig = { ...shopDraft, customBillQrImageDataUrl: undefined };
+    setShopDraft(nextShop);
+    onUpdateShop(nextShop);
+    playPosBeep('tap');
+    showSuccess('Custom QR image removed. Fallback link QR restored.');
   };
 
   const openAddStaffModal = () => {
@@ -409,7 +442,7 @@ export const SettingsUsersView: React.FC<SettingsUsersViewProps> = ({
   return (
     <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
       {/* Top Sticky Admin Segmented Workspace Header */}
-      <div className="glass-bubble-panel border-x-0 border-t-0 px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 shrink-0 z-10">
+      <div className="glass-bubble-panel border-x-0 border-t-0 px-3 sm:px-5 py-3 flex flex-wrap items-center justify-between gap-2.5 sm:gap-3 shrink-0 z-10">
         <div className="flex items-center gap-3 min-w-0">
           {shopDraft.logoDataUrl ? (
             <img
@@ -432,7 +465,7 @@ export const SettingsUsersView: React.FC<SettingsUsersViewProps> = ({
           </div>
         </div>
 
-        <div className="flex items-center gap-1 p-1 bubble-dock rounded-full overflow-x-auto max-w-full">
+        <div className="flex items-center gap-1 p-1 bubble-dock rounded-full overflow-x-auto no-scrollbar max-w-full">
           {(
             [
               { id: 'store_logo', label: 'Store & Logo', Icon: Store },
@@ -465,7 +498,7 @@ export const SettingsUsersView: React.FC<SettingsUsersViewProps> = ({
       </div>
 
       {/* Scrollable Workspace Content */}
-      <div className="flex-1 min-h-0 overflow-y-auto pos-scroll p-5 space-y-5">
+      <div className="flex-1 min-h-0 overflow-y-auto pos-scroll p-3 sm:p-5 space-y-4 sm:space-y-5">
         {savedNotice && (
           <div
             role="status"
@@ -518,17 +551,17 @@ export const SettingsUsersView: React.FC<SettingsUsersViewProps> = ({
 
                 <div className="space-y-1">
                   <div className="text-xs font-bold text-slate-800 dark:text-slate-200">
-                    {shopDraft.logoDataUrl ? 'Custom Store Logo Active' : 'Using Default Monogram Mark'}
+                    {shopDraft.logoDataUrl ? 'Dark-Fill Thermal Logo Active' : 'Using Default Monogram Mark'}
                   </div>
                   <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                    Appears in top navigation, lockscreen, customer display, thermal receipts &amp; A4 Excel reports.
+                    Auto-converts PNG, JPG, WebP &amp; SVG into crisp dark-fill ink for thermal printers &amp; PDF bills.
                   </p>
                 </div>
 
                 <input
                   ref={logoInputRef}
                   type="file"
-                  accept="image/png,image/jpeg,image/webp,image/svg+xml"
+                  accept="image/png,image/jpeg,image/webp,image/svg+xml,.svg"
                   onChange={handleLogoUpload}
                   className="hidden"
                   aria-label="Upload shop logo image"
@@ -547,6 +580,56 @@ export const SettingsUsersView: React.FC<SettingsUsersViewProps> = ({
                     <button
                       type="button"
                       onClick={handleRemoveLogo}
+                      className="h-9 px-3.5 rounded-full btn-3d-surface text-xs font-bold text-rose-600 dark:text-rose-400 flex items-center gap-1.5"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      <span>Remove</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Per-Shop Custom QR Image Upload */}
+              <div className="rounded-2xl border border-dashed border-blue-300 dark:border-blue-800/70 bg-blue-50/50 dark:bg-blue-950/20 p-4 flex flex-col items-center text-center gap-2.5">
+                <div className="flex items-center gap-1.5 text-xs font-extrabold text-slate-900 dark:text-white">
+                  <QrCode className="h-4 w-4 text-blue-600 dark:text-blue-400" />
+                  <span>Custom Shop QR Code Image</span>
+                </div>
+                {shopDraft.customBillQrImageDataUrl ? (
+                  <img
+                    src={shopDraft.customBillQrImageDataUrl}
+                    alt="Uploaded custom shop QR"
+                    className="h-24 w-24 rounded-xl object-contain bg-white p-1.5 border border-slate-300 [image-rendering:pixelated]"
+                  />
+                ) : (
+                  <div className="h-16 w-16 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 flex items-center justify-center text-slate-400">
+                    <QrCode className="h-8 w-8" />
+                  </div>
+                )}
+                <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-snug">
+                  Upload your own Raast / JazzCash / Review / WhatsApp QR picture for <strong>{shopDraft.name}</strong>. Printed directly on every receipt instead of auto-generated QR.
+                </p>
+                <input
+                  ref={qrInputRef}
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp,image/svg+xml,.svg"
+                  onChange={handleCustomQrUpload}
+                  className="hidden"
+                  aria-label="Upload custom shop QR image"
+                />
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => qrInputRef.current?.click()}
+                    className="h-9 px-4 rounded-full btn-3d-primary text-xs font-bold flex items-center gap-1.5"
+                  >
+                    <QrCode className="h-3.5 w-3.5" />
+                    <span>{shopDraft.customBillQrImageDataUrl ? 'Replace Custom QR' : 'Upload Custom QR'}</span>
+                  </button>
+                  {shopDraft.customBillQrImageDataUrl && (
+                    <button
+                      type="button"
+                      onClick={handleRemoveCustomQr}
                       className="h-9 px-3.5 rounded-full btn-3d-surface text-xs font-bold text-rose-600 dark:text-rose-400 flex items-center gap-1.5"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
@@ -632,9 +715,18 @@ export const SettingsUsersView: React.FC<SettingsUsersViewProps> = ({
                 <div className="pt-1 flex justify-center">
                   <ProductBarcodeSvg code="ORD-1042" height={32} showLabel className="max-w-[180px]" />
                 </div>
-                {shopDraft.customBillQrValue && (
-                  <div className="text-[9px] font-extrabold text-blue-700 uppercase">
-                    QR: {shopDraft.customBillQrLabel || 'Scan QR Code'}
+                {(shopDraft.customBillQrImageDataUrl || shopDraft.customBillQrValue) && (
+                  <div className="pt-1 flex flex-col items-center gap-1">
+                    {shopDraft.customBillQrImageDataUrl && (
+                      <img
+                        src={shopDraft.customBillQrImageDataUrl}
+                        alt="Live custom QR preview"
+                        className="h-14 w-14 border border-slate-300 bg-white p-0.5 object-contain [image-rendering:pixelated]"
+                      />
+                    )}
+                    <div className="text-[9px] font-extrabold text-slate-900 uppercase">
+                      QR: {shopDraft.customBillQrLabel || 'Scan QR Code'}
+                    </div>
                   </div>
                 )}
                 <div className="pt-1 border-t border-dashed border-slate-300 text-[9px] font-extrabold text-slate-900 uppercase">
@@ -739,30 +831,6 @@ export const SettingsUsersView: React.FC<SettingsUsersViewProps> = ({
                   />
                 </div>
                 <div>
-                  <div className="flex items-center justify-between gap-2 mb-1">
-                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
-                      Shop Website Domain
-                    </label>
-                    {onOpenWebsiteSetup && (
-                      <button
-                        type="button"
-                        onClick={onOpenWebsiteSetup}
-                        className="text-[11px] font-bold text-blue-600 dark:text-blue-400 hover:underline flex items-center gap-1"
-                      >
-                        <Globe className="h-3 w-3" />
-                        <span>Connect &amp; Customize Shop Website</span>
-                      </button>
-                    )}
-                  </div>
-                  <input
-                    type="text"
-                    placeholder="order.yourshop.com"
-                    value={shopDraft.website || ''}
-                    onChange={(e) => setShopDraft({ ...shopDraft, website: e.target.value })}
-                    className="w-full h-11 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 text-sm text-slate-900 dark:text-white"
-                  />
-                </div>
-                <div>
                   <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
                     Bill Partner Domain
                   </label>
@@ -852,6 +920,106 @@ export const SettingsUsersView: React.FC<SettingsUsersViewProps> = ({
                 </div>
               </div>
 
+              {/* Per-Shop Opening/Closing Business Hours & KDS Auto-Serve */}
+              <div className="pt-4 border-t border-slate-200/70 dark:border-slate-800 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Clock className="h-4 w-4 text-blue-600 dark:text-blue-400" />
+                    <div>
+                      <div className="text-xs font-extrabold text-slate-900 dark:text-white">
+                        Business Hours (Overnight Same-Day Rollover) &amp; KDS Timer
+                      </div>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Active Window:{' '}
+                        <strong className="font-mono text-blue-700 dark:text-blue-300">
+                          {getBusinessDayWindowLabel(shopDraft)}
+                        </strong>
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        playPosBeep('tap');
+                        setShopDraft({
+                          ...shopDraft,
+                          openingTime: '16:00',
+                          closingTime: '04:00',
+                        });
+                      }}
+                      className="h-8 px-3 rounded-full btn-3d-surface text-[11px] font-bold text-blue-700 dark:text-blue-300"
+                    >
+                      4:00 PM → 4:00 AM (Same 1 Day)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        playPosBeep('tap');
+                        setShopDraft({
+                          ...shopDraft,
+                          openingTime: '',
+                          closingTime: '',
+                        });
+                      }}
+                      className="h-8 px-3 rounded-full btn-3d-surface text-[11px] font-semibold"
+                    >
+                      Standard 24h Day
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      Shop Opening Time
+                    </label>
+                    <input
+                      type="time"
+                      value={shopDraft.openingTime || ''}
+                      onChange={(e) =>
+                        setShopDraft({ ...shopDraft, openingTime: e.target.value })
+                      }
+                      className="w-full h-11 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 font-mono text-sm text-slate-900 dark:text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      Shop Closing Time
+                    </label>
+                    <input
+                      type="time"
+                      value={shopDraft.closingTime || ''}
+                      onChange={(e) =>
+                        setShopDraft({ ...shopDraft, closingTime: e.target.value })
+                      }
+                      className="w-full h-11 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 font-mono text-sm text-slate-900 dark:text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      KDS Auto-Serve Timer
+                    </label>
+                    <select
+                      value={shopDraft.kdsAutoServeMinutes ?? 40}
+                      onChange={(e) =>
+                        setShopDraft({
+                          ...shopDraft,
+                          kdsAutoServeMinutes: Number(e.target.value),
+                        })
+                      }
+                      className="w-full h-11 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 text-sm text-slate-900 dark:text-white"
+                    >
+                      <option value={40}>40 Minutes (Recommended)</option>
+                      <option value={20}>20 Minutes</option>
+                      <option value={30}>30 Minutes</option>
+                      <option value={60}>60 Minutes</option>
+                      <option value={0}>Disabled (Manual Serve Only)</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+
               <div className="pt-2 flex justify-end">
                 <button
                   type="submit"
@@ -863,6 +1031,83 @@ export const SettingsUsersView: React.FC<SettingsUsersViewProps> = ({
               </div>
             </section>
           </form>
+        )}
+
+        {activeSection === 'store_logo' && (
+          <section className="glass-bubble-panel rounded-[24px] p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200/70 dark:border-slate-800 pb-3">
+              <div className="flex items-center gap-2">
+                <Volume2 className="h-4 w-4 text-blue-600 dark:text-blue-400" />
+                <div>
+                  <h2 className="text-sm font-extrabold text-slate-900 dark:text-white">
+                    Hardware Audio Profile &amp; POS Sound Effects
+                  </h2>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Choose tone style, adjust volume, and test register beeps
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-1 p-1 bubble-dock rounded-full">
+                {(['modern', 'classic', 'chime'] as const).map((p) => (
+                  <button
+                    key={p}
+                    type="button"
+                    onClick={() => {
+                      setPosSoundProfile(p);
+                      setSoundProfileState(p);
+                      playPosBeep('add');
+                    }}
+                    className={`h-8 px-3.5 rounded-full text-xs font-bold capitalize ${
+                      soundProfile === p ? 'btn-3d-primary' : 'text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    {p}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-center">
+              <div className="lg:col-span-5">
+                <div className="flex items-center justify-between mb-1.5 text-xs">
+                  <span className="font-bold text-slate-700 dark:text-slate-300">Effect Volume</span>
+                  <span className="font-mono font-bold text-blue-600 dark:text-blue-400 tabular-nums">
+                    {Math.round(soundVolume * 100)}%
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  aria-label="POS Sound Effect Volume"
+                  min="0.1"
+                  max="1"
+                  step="0.05"
+                  value={soundVolume}
+                  onChange={(e) => {
+                    const next = Number(e.target.value);
+                    setSoundVolumeState(next);
+                    setPosSoundVolume(next);
+                  }}
+                  onMouseUp={() => playPosBeep('tap')}
+                  onTouchEnd={() => playPosBeep('tap')}
+                  className="w-full accent-blue-600"
+                />
+              </div>
+
+              <div className="lg:col-span-7 grid grid-cols-2 sm:grid-cols-3 gap-2">
+                {SOUND_TESTS.map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => playPosBeep(item.id)}
+                    className="h-10 px-3 rounded-full btn-3d-surface text-xs font-bold flex items-center justify-center gap-1.5"
+                  >
+                    <Volume2 className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
+                    <span>{item.label}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          </section>
         )}
 
         {/* TAB 2: TAX, CHARGES & LOYALTY */}
@@ -967,7 +1212,23 @@ export const SettingsUsersView: React.FC<SettingsUsersViewProps> = ({
                     className="w-full h-11 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 font-mono text-sm text-slate-900 dark:text-white"
                   />
                 </div>
-                <div className="hidden sm:block" />
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Default Packaging Fee ({shopDraft.currency})
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    value={shopDraft.defaultPackagingFee ?? 0}
+                    onChange={(e) =>
+                      setShopDraft({
+                        ...shopDraft,
+                        defaultPackagingFee: Math.max(0, Number(e.target.value) || 0),
+                      })
+                    }
+                    className="w-full h-11 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 font-mono text-sm text-slate-900 dark:text-white"
+                  />
+                </div>
 
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
@@ -1006,6 +1267,217 @@ export const SettingsUsersView: React.FC<SettingsUsersViewProps> = ({
                     className="w-full h-11 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 font-mono text-sm text-slate-900 dark:text-white"
                   />
                 </div>
+              </div>
+
+              {/* Delivery Boys / Riders Roster */}
+              <div className="pt-3 border-t border-slate-200/70 dark:border-slate-800 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-bold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
+                      <Bike className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+                      <span>Saved Delivery Boys / Riders</span>
+                    </div>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Save rider names, contact phones, and per-delivery commissions for instant POS auto-fill &amp; settlement slips
+                    </p>
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                  <input
+                    type="text"
+                    value={newRiderName}
+                    onChange={(e) => setNewRiderName(e.target.value)}
+                    placeholder="Rider name (e.g. Kamran Rider)"
+                    className="sm:col-span-5 h-10 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 text-xs text-slate-900 dark:text-white"
+                  />
+                  <input
+                    type="tel"
+                    value={newRiderPhone}
+                    onChange={(e) => setNewRiderPhone(e.target.value)}
+                    placeholder="Rider Phone (+92...)"
+                    className="sm:col-span-4 h-10 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 font-mono text-xs text-slate-900 dark:text-white"
+                  />
+                  <input
+                    type="number"
+                    min="0"
+                    value={newRiderCommission}
+                    onChange={(e) => setNewRiderCommission(e.target.value)}
+                    placeholder={`Fee (${shopDraft.currency})`}
+                    className="sm:col-span-3 h-10 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 font-mono text-xs text-slate-900 dark:text-white"
+                  />
+                </div>
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const clean = newRiderName.trim();
+                      if (!clean) return;
+                      playPosBeep('add');
+                      const existingNames = shopDraft.deliveryRiders || [];
+                      const nextNames = existingNames.some((r) => r.toLowerCase() === clean.toLowerCase())
+                        ? existingNames
+                        : [...existingNames, clean];
+                      const existingDir = shopDraft.deliveryRiderDirectory || [];
+                      const commNum = Math.max(0, Number(newRiderCommission) || 0);
+                      const nextDir = [
+                        ...existingDir.filter((d) => d.name.toLowerCase() !== clean.toLowerCase()),
+                        {
+                          id: `rider-${Date.now().toString(36)}`,
+                          name: clean,
+                          phone: newRiderPhone.trim() || undefined,
+                          commissionPerDelivery: commNum > 0 ? commNum : undefined,
+                        },
+                      ];
+                      setShopDraft({
+                        ...shopDraft,
+                        deliveryRiders: nextNames,
+                        deliveryRiderDirectory: nextDir,
+                      });
+                      setNewRiderName('');
+                      setNewRiderPhone('');
+                      setNewRiderCommission('');
+                    }}
+                    className="h-9 px-4 rounded-full btn-3d-surface text-xs font-bold flex items-center gap-1 shrink-0"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    <span>Add Rider</span>
+                  </button>
+                </div>
+                {(shopDraft.deliveryRiders || []).length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {(shopDraft.deliveryRiders || []).map((rider) => {
+                      const prof = (shopDraft.deliveryRiderDirectory || []).find(
+                        (d) => d.name.toLowerCase() === rider.toLowerCase()
+                      );
+                      return (
+                        <span
+                          key={rider}
+                          className="inline-flex items-center gap-1.5 h-8 pl-3 pr-2 rounded-full border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-xs font-semibold text-slate-800 dark:text-slate-200"
+                        >
+                          <span>
+                            {rider}
+                            {prof?.phone ? ` · ${prof.phone}` : ''}
+                            {prof?.commissionPerDelivery ? ` (+${prof.commissionPerDelivery})` : ''}
+                          </span>
+                          <button
+                            type="button"
+                            aria-label={`Remove rider ${rider}`}
+                            onClick={() => {
+                              playPosBeep('tap');
+                              setShopDraft({
+                                ...shopDraft,
+                                deliveryRiders: (shopDraft.deliveryRiders || []).filter((r) => r !== rider),
+                                deliveryRiderDirectory: (shopDraft.deliveryRiderDirectory || []).filter(
+                                  (d) => d.name.toLowerCase() !== rider.toLowerCase()
+                                ),
+                              });
+                            }}
+                            className="h-5 w-5 rounded-full hover:bg-rose-100 dark:hover:bg-rose-950/60 text-slate-500 hover:text-rose-600 flex items-center justify-center"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        </span>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Delivery Zones & Preset Charges */}
+              <div className="pt-3 border-t border-slate-200/70 dark:border-slate-800 space-y-2.5">
+                <div>
+                  <div className="text-xs font-bold text-slate-800 dark:text-slate-200">
+                    Delivery Zones &amp; Preset Fees
+                  </div>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Define area presets with delivery fee and estimated arrival time for 1-tap POS dispatch
+                  </p>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                  <input
+                    type="text"
+                    value={newZoneName}
+                    onChange={(e) => setNewZoneName(e.target.value)}
+                    placeholder="Zone / Area (e.g. Gulberg III)"
+                    className="sm:col-span-5 h-10 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 text-xs text-slate-900 dark:text-white"
+                  />
+                  <input
+                    type="number"
+                    min="0"
+                    value={newZoneFee}
+                    onChange={(e) => setNewZoneFee(e.target.value)}
+                    placeholder={`Fee (${shopDraft.currency})`}
+                    className="sm:col-span-4 h-10 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 font-mono text-xs text-slate-900 dark:text-white"
+                  />
+                  <input
+                    type="number"
+                    min="5"
+                    value={newZoneEta}
+                    onChange={(e) => setNewZoneEta(e.target.value)}
+                    placeholder="ETA mins"
+                    className="sm:col-span-3 h-10 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 font-mono text-xs text-slate-900 dark:text-white"
+                  />
+                </div>
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const clean = newZoneName.trim();
+                      if (!clean) return;
+                      playPosBeep('add');
+                      const feeNum = Math.max(0, Number(newZoneFee) || 0);
+                      const etaNum = Math.max(5, Number(newZoneEta) || 35);
+                      const nextZones = [
+                        ...(shopDraft.deliveryZones || []).filter(
+                          (z) => z.name.toLowerCase() !== clean.toLowerCase()
+                        ),
+                        {
+                          id: `zone-${Date.now().toString(36)}`,
+                          name: clean,
+                          fee: feeNum,
+                          etaMinutes: etaNum,
+                        },
+                      ];
+                      setShopDraft({ ...shopDraft, deliveryZones: nextZones });
+                      setNewZoneName('');
+                      setNewZoneFee('');
+                      setNewZoneEta('35');
+                    }}
+                    className="h-9 px-4 rounded-full btn-3d-surface text-xs font-bold flex items-center gap-1 shrink-0"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    <span>Add Zone</span>
+                  </button>
+                </div>
+                {(shopDraft.deliveryZones || []).length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {(shopDraft.deliveryZones || []).map((z) => (
+                      <span
+                        key={z.id}
+                        className="inline-flex items-center gap-1.5 h-8 pl-3 pr-2 rounded-full border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-xs font-semibold text-slate-800 dark:text-slate-200"
+                      >
+                        <span>
+                          {z.name} · {formatMoney(z.fee, shopDraft.currency)}
+                          {z.etaMinutes ? ` · ${z.etaMinutes}m` : ''}
+                        </span>
+                        <button
+                          type="button"
+                          aria-label={`Remove zone ${z.name}`}
+                          onClick={() => {
+                            playPosBeep('tap');
+                            setShopDraft({
+                              ...shopDraft,
+                              deliveryZones: (shopDraft.deliveryZones || []).filter((x) => x.id !== z.id),
+                            });
+                          }}
+                          className="h-5 w-5 rounded-full hover:bg-rose-100 dark:hover:bg-rose-950/60 text-slate-500 hover:text-rose-600 flex items-center justify-center"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
               </div>
 
               <div className="pt-2 flex justify-end">
@@ -1119,7 +1591,7 @@ export const SettingsUsersView: React.FC<SettingsUsersViewProps> = ({
                       value={staffSearch}
                       onChange={(e) => setStaffSearch(e.target.value)}
                       placeholder="Filter staff..."
-                      className="h-9 w-48 rounded-full border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 pl-8 pr-3 text-xs text-slate-900 dark:text-white"
+                      className="h-9 w-full sm:w-48 rounded-full border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 pl-8 pr-3 text-xs text-slate-900 dark:text-white"
                     />
                   </div>
                   <button
@@ -1134,7 +1606,7 @@ export const SettingsUsersView: React.FC<SettingsUsersViewProps> = ({
               </div>
 
               <div className="overflow-x-auto border border-slate-200/80 dark:border-slate-800 rounded-2xl">
-                <table className="w-full text-left border-collapse text-xs">
+                <table className="w-full min-w-[640px] text-left border-collapse text-xs">
                   <thead className="bg-slate-50/90 dark:bg-slate-900/90 border-b border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400 font-bold">
                     <tr>
                       <th className="py-2.5 px-4">Staff Member</th>
@@ -1404,7 +1876,7 @@ export const SettingsUsersView: React.FC<SettingsUsersViewProps> = ({
                       value={auditSearch}
                       onChange={(e) => setAuditSearch(e.target.value)}
                       placeholder="Search logs..."
-                      className="h-9 w-48 rounded-full border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 pl-8 pr-3 text-xs text-slate-900 dark:text-white"
+                      className="h-9 w-full sm:w-48 rounded-full border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 pl-8 pr-3 text-xs text-slate-900 dark:text-white"
                     />
                   </div>
                   <select
@@ -1422,8 +1894,8 @@ export const SettingsUsersView: React.FC<SettingsUsersViewProps> = ({
                 </div>
               </div>
 
-              <div className="max-h-96 overflow-y-auto pos-scroll border border-slate-200 dark:border-slate-800 rounded-2xl">
-                <table className="w-full text-left border-collapse text-xs">
+              <div className="max-h-96 overflow-auto pos-scroll border border-slate-200 dark:border-slate-800 rounded-2xl">
+                <table className="w-full min-w-[640px] text-left border-collapse text-xs">
                   <thead className="bg-slate-50 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 sticky top-0">
                     <tr className="text-slate-500 dark:text-slate-400 font-bold">
                       <th className="py-2.5 px-3">Timestamp</th>

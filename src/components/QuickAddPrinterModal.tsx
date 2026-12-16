@@ -234,7 +234,7 @@ export const QuickAddPrinterModal: React.FC<QuickAddPrinterModalProps> = ({
       useFontB: receiptTextSize === 'compact',
       escposCompat: compat,
       mode:
-        c.source === 'lan_tcp' || c.source === 'bridge' || c.source === 'os_spooler' || c.source === 'usb_pnp'
+        c.source === 'lan_tcp' || c.source === 'bridge' || c.source === 'os_spooler'
           ? 'bridge'
           : 'browser',
       printerName: c.printerName,

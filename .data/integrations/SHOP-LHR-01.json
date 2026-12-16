@@ -1,0 +1,528 @@
+{
+  "shopId": "SHOP-LHR-01",
+  "shopName": "Lahore Fried Chiken",
+  "websiteSlug": "lahore-fried-chiken",
+  "websiteAddress": "lahorefriedchiken.online",
+  "allowedOrigins": [
+    "https://lahorefriedchiken.online"
+  ],
+  "webhookToken": "trvx_8bf4934501b7e9aeab33acb678536bd7b37f439a33d2504c",
+  "whatsappBusinessNumber": "",
+  "whatsappPhoneNumberId": "",
+  "whatsappVerifyToken": "",
+  "autoLandOnlineOrders": true,
+  "currency": "PKR",
+  "taxRate": 16,
+  "taxMode": "exclusive",
+  "deliveryFee": 150,
+  "categories": [
+    {
+      "id": "cat-burgers",
+      "name": "Smash Burgers",
+      "kotStation": "hot_kitchen",
+      "sortOrder": 1
+    },
+    {
+      "id": "cat-chicken",
+      "name": "Crispy Chicken",
+      "kotStation": "hot_kitchen",
+      "sortOrder": 2
+    },
+    {
+      "id": "cat-pizza",
+      "name": "Artisan Pizza",
+      "kotStation": "hot_kitchen",
+      "sortOrder": 3
+    },
+    {
+      "id": "cat-sides",
+      "name": "Loaded Sides",
+      "kotStation": "hot_kitchen",
+      "sortOrder": 4
+    },
+    {
+      "id": "cat-coffee",
+      "name": "Specialty Coffee",
+      "kotStation": "bar_cafe",
+      "sortOrder": 5
+    },
+    {
+      "id": "cat-desserts",
+      "name": "Desserts & Shakes",
+      "kotStation": "dessert",
+      "sortOrder": 6
+    }
+  ],
+  "menuItems": [
+    {
+      "id": "item-1797153351569",
+      "categoryId": "cat-burgers",
+      "name": "Zinger Burger",
+      "sku": "SKU-88221",
+      "barcode": "8964003670863",
+      "price": 500,
+      "unit": "pcs",
+      "allowDecimalQty": false,
+      "iconKey": "burger",
+      "trackStock": true,
+      "stockQty": 20,
+      "lowStockThreshold": 5,
+      "available": true,
+      "isFavorite": false,
+      "variants": [],
+      "modifiers": []
+    },
+    {
+      "id": "item-wagyu-smash",
+      "categoryId": "cat-burgers",
+      "name": "Double Wagyu Smash",
+      "sku": "BGR-101",
+      "price": 1290,
+      "imageUrl": "/src/assets/images/menu_smash_burger_1795894826961.jpg",
+      "iconKey": "burger",
+      "isFavorite": true,
+      "trackStock": true,
+      "stockQty": 38,
+      "lowStockThreshold": 8,
+      "available": true,
+      "variants": [
+        {
+          "id": "v-single",
+          "name": "Single Patty",
+          "priceOverride": 950
+        },
+        {
+          "id": "v-double",
+          "name": "Double Patty",
+          "priceOverride": 1290
+        },
+        {
+          "id": "v-triple",
+          "name": "Triple Stack",
+          "priceOverride": 1650
+        }
+      ],
+      "modifiers": [
+        {
+          "id": "mod-cheddar",
+          "name": "Extra Aged Cheddar",
+          "priceDelta": 150
+        },
+        {
+          "id": "mod-jalapeno",
+          "name": "Pickled Jalapeños",
+          "priceDelta": 80
+        },
+        {
+          "id": "mod-truffle",
+          "name": "Truffle Mayo",
+          "priceDelta": 120
+        },
+        {
+          "id": "mod-no-onion",
+          "name": "No Onions",
+          "priceDelta": 0
+        }
+      ]
+    },
+    {
+      "id": "item-truffle-swiss",
+      "categoryId": "cat-burgers",
+      "name": "Truffle Swiss Melt",
+      "sku": "BGR-102",
+      "price": 1180,
+      "iconKey": "burger",
+      "trackStock": true,
+      "stockQty": 24,
+      "lowStockThreshold": 6,
+      "available": true,
+      "variants": [
+        {
+          "id": "v-reg",
+          "name": "Regular",
+          "priceOverride": 1180
+        },
+        {
+          "id": "v-meal",
+          "name": "Combo w/ Fries & Drink",
+          "priceOverride": 1580
+        }
+      ],
+      "modifiers": [
+        {
+          "id": "mod-mush",
+          "name": "Sautéed Mushrooms",
+          "priceDelta": 160
+        },
+        {
+          "id": "mod-cheddar",
+          "name": "Extra Swiss Cheese",
+          "priceDelta": 150
+        },
+        {
+          "id": "mod-welldone",
+          "name": "Well Done",
+          "priceDelta": 0
+        }
+      ]
+    },
+    {
+      "id": "item-crispy-buttermilk",
+      "categoryId": "cat-chicken",
+      "name": "Buttermilk Crispy Fillet",
+      "sku": "CHK-201",
+      "price": 990,
+      "imageUrl": "/src/assets/images/menu_crispy_chicken_1795894826149.jpg",
+      "iconKey": "chicken",
+      "trackStock": true,
+      "stockQty": 4,
+      "lowStockThreshold": 8,
+      "available": true,
+      "variants": [
+        {
+          "id": "v-classic",
+          "name": "Classic Crunch",
+          "priceOverride": 990
+        },
+        {
+          "id": "v-nashville",
+          "name": "Nashville Hot",
+          "priceOverride": 1090
+        }
+      ],
+      "modifiers": [
+        {
+          "id": "mod-spicy",
+          "name": "Extra Spicy Glaze",
+          "priceDelta": 60
+        },
+        {
+          "id": "mod-nomayo",
+          "name": "No Mayo",
+          "priceDelta": 0
+        },
+        {
+          "id": "mod-slaw",
+          "name": "Extra Slaw",
+          "priceDelta": 90
+        }
+      ]
+    },
+    {
+      "id": "item-wings-6pc",
+      "categoryId": "cat-chicken",
+      "name": "Honey Sriracha Wings",
+      "sku": "CHK-202",
+      "price": 850,
+      "iconKey": "chicken",
+      "trackStock": true,
+      "stockQty": 30,
+      "lowStockThreshold": 6,
+      "available": true,
+      "variants": [
+        {
+          "id": "v-6pc",
+          "name": "6 Pieces",
+          "priceOverride": 850
+        },
+        {
+          "id": "v-12pc",
+          "name": "12 Pieces",
+          "priceOverride": 1550
+        }
+      ],
+      "modifiers": [
+        {
+          "id": "mod-ranch",
+          "name": "Ranch Dip",
+          "priceDelta": 90
+        },
+        {
+          "id": "mod-blue",
+          "name": "Garlic Herb Dip",
+          "priceDelta": 90
+        }
+      ]
+    },
+    {
+      "id": "item-pepperoni-pizza",
+      "categoryId": "cat-pizza",
+      "name": "Sourdough Pepperoni",
+      "sku": "PIZ-301",
+      "price": 1650,
+      "imageUrl": "/src/assets/images/menu_pepperoni_pizza_1795894827952.jpg",
+      "iconKey": "pizza",
+      "isFavorite": true,
+      "trackStock": true,
+      "stockQty": 18,
+      "lowStockThreshold": 5,
+      "available": true,
+      "variants": [
+        {
+          "id": "v-10",
+          "name": "10\" Personal",
+          "priceOverride": 1350
+        },
+        {
+          "id": "v-12",
+          "name": "12\" Regular",
+          "priceOverride": 1650
+        },
+        {
+          "id": "v-15",
+          "name": "15\" Large",
+          "priceOverride": 2250
+        }
+      ],
+      "modifiers": [
+        {
+          "id": "mod-mozz",
+          "name": "Extra Mozzarella",
+          "priceDelta": 220
+        },
+        {
+          "id": "mod-olives",
+          "name": "Black Olives",
+          "priceDelta": 110
+        },
+        {
+          "id": "mod-honey",
+          "name": "Hot Honey Drizzle",
+          "priceDelta": 140
+        }
+      ]
+    },
+    {
+      "id": "item-margherita-pizza",
+      "categoryId": "cat-pizza",
+      "name": "Wood-Fired Margherita",
+      "sku": "PIZ-302",
+      "price": 1390,
+      "iconKey": "pizza",
+      "trackStock": true,
+      "stockQty": 22,
+      "lowStockThreshold": 5,
+      "available": true,
+      "variants": [
+        {
+          "id": "v-10",
+          "name": "10\" Personal",
+          "priceOverride": 1150
+        },
+        {
+          "id": "v-12",
+          "name": "12\" Regular",
+          "priceOverride": 1390
+        },
+        {
+          "id": "v-15",
+          "name": "15\" Large",
+          "priceOverride": 1890
+        }
+      ],
+      "modifiers": [
+        {
+          "id": "mod-basil",
+          "name": "Fresh Burrata Add-on",
+          "priceDelta": 350
+        },
+        {
+          "id": "mod-garlic",
+          "name": "Roasted Garlic Crust",
+          "priceDelta": 100
+        }
+      ]
+    },
+    {
+      "id": "item-loaded-fries",
+      "categoryId": "cat-sides",
+      "name": "Cheddar Bacon Fries",
+      "sku": "SID-401",
+      "price": 680,
+      "imageUrl": "/src/assets/images/menu_loaded_fries_1795894826961.jpg",
+      "iconKey": "fries",
+      "trackStock": true,
+      "stockQty": 45,
+      "lowStockThreshold": 10,
+      "available": true,
+      "variants": [
+        {
+          "id": "v-reg",
+          "name": "Regular Basket",
+          "priceOverride": 680
+        },
+        {
+          "id": "v-share",
+          "name": "Sharing Tray",
+          "priceOverride": 1050
+        }
+      ],
+      "modifiers": [
+        {
+          "id": "mod-jal",
+          "name": "Add Jalapeños",
+          "priceDelta": 70
+        },
+        {
+          "id": "mod-chipotle",
+          "name": "Smoky Chipotle Dip",
+          "priceDelta": 80
+        }
+      ]
+    },
+    {
+      "id": "item-truffle-fries",
+      "categoryId": "cat-sides",
+      "name": "Parmesan Truffle Fries",
+      "sku": "SID-402",
+      "price": 590,
+      "iconKey": "fries",
+      "trackStock": false,
+      "stockQty": 99,
+      "lowStockThreshold": 5,
+      "available": true,
+      "variants": [],
+      "modifiers": [
+        {
+          "id": "mod-aioli",
+          "name": "Garlic Aioli",
+          "priceDelta": 80
+        }
+      ]
+    },
+    {
+      "id": "item-spanish-latte",
+      "categoryId": "cat-coffee",
+      "name": "Iced Caramel Spanish Latte",
+      "sku": "COF-501",
+      "price": 690,
+      "imageUrl": "/src/assets/images/menu_iced_latte_1795894827524.jpg",
+      "iconKey": "coffee",
+      "isFavorite": true,
+      "trackStock": false,
+      "stockQty": 99,
+      "lowStockThreshold": 5,
+      "available": true,
+      "variants": [
+        {
+          "id": "v-reg",
+          "name": "12oz Regular",
+          "priceOverride": 690
+        },
+        {
+          "id": "v-lrg",
+          "name": "16oz Large",
+          "priceOverride": 840
+        }
+      ],
+      "modifiers": [
+        {
+          "id": "mod-oat",
+          "name": "Oat Milk Swap",
+          "priceDelta": 180
+        },
+        {
+          "id": "mod-shot",
+          "name": "Extra Espresso Shot",
+          "priceDelta": 150
+        },
+        {
+          "id": "mod-less-ice",
+          "name": "Light Ice",
+          "priceDelta": 0
+        }
+      ]
+    },
+    {
+      "id": "item-flat-white",
+      "categoryId": "cat-coffee",
+      "name": "Single-Origin Flat White",
+      "sku": "COF-502",
+      "price": 560,
+      "iconKey": "coffee",
+      "trackStock": false,
+      "stockQty": 99,
+      "lowStockThreshold": 5,
+      "available": true,
+      "variants": [
+        {
+          "id": "v-8oz",
+          "name": "8oz Hot",
+          "priceOverride": 560
+        },
+        {
+          "id": "v-12oz",
+          "name": "12oz Hot",
+          "priceOverride": 680
+        }
+      ],
+      "modifiers": [
+        {
+          "id": "mod-decaf",
+          "name": "Decaf Roast",
+          "priceDelta": 0
+        },
+        {
+          "id": "mod-oat",
+          "name": "Almond Milk",
+          "priceDelta": 160
+        }
+      ]
+    },
+    {
+      "id": "item-mint-cooler",
+      "categoryId": "cat-coffee",
+      "name": "Mint Lime Sparkler",
+      "sku": "DRK-503",
+      "price": 420,
+      "iconKey": "drink",
+      "trackStock": true,
+      "stockQty": 3,
+      "lowStockThreshold": 8,
+      "available": true,
+      "variants": [],
+      "modifiers": [
+        {
+          "id": "mod-nosugar",
+          "name": "Zero Sugar",
+          "priceDelta": 0
+        }
+      ]
+    },
+    {
+      "id": "item-fudge-brownie",
+      "categoryId": "cat-desserts",
+      "name": "Hazelnut Fudge Brownie",
+      "sku": "DES-601",
+      "price": 640,
+      "imageUrl": "/src/assets/images/menu_chocolate_brownie_1795894828189.jpg",
+      "iconKey": "dessert",
+      "trackStock": true,
+      "stockQty": 14,
+      "lowStockThreshold": 4,
+      "available": true,
+      "variants": [
+        {
+          "id": "v-warm",
+          "name": "Warm Plate",
+          "priceOverride": 640
+        },
+        {
+          "id": "v-alamode",
+          "name": "W/ Vanilla Bean Scoop",
+          "priceOverride": 850
+        }
+      ],
+      "modifiers": [
+        {
+          "id": "mod-ganache",
+          "name": "Extra Dark Ganache",
+          "priceDelta": 110
+        }
+      ]
+    }
+  ],
+  "pendingOrders": [],
+  "processedIds": [],
+  "updatedAt": "2026-12-16T13:32:50.053Z"
+}

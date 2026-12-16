@@ -4,7 +4,7 @@ export type TaxMode = 'inclusive' | 'exclusive';
 
 export type OrderType = 'dine_in' | 'takeaway' | 'delivery';
 
-export type OrderStatus = 'open' | 'settled' | 'held' | 'voided';
+export type OrderStatus = 'open' | 'settled' | 'held' | 'voided' | 'refunded';
 
 export type KdsStatus = 'queued' | 'cooking' | 'ready' | 'served';
 
@@ -14,7 +14,7 @@ export type PaymentMethod = 'cash' | 'card' | 'raast' | 'jazzcash' | 'easypaisa'
 
 export type ExpenseCategory = 'Raw Materials' | 'Gas/Fuel' | 'Packaging' | 'Staff' | 'Utilities';
 
-export type TableStatus = 'available' | 'occupied' | 'prebill';
+export type TableStatus = 'available' | 'occupied' | 'prebill' | 'reserved' | 'cleaning';
 
 export type ShopBusinessType = 'restaurant' | 'mart_grocery';
 
@@ -47,6 +47,31 @@ export interface ShopLicenseState {
   lastCheckedAt?: string;
 }
 
+export interface DeliveryRiderProfile {
+  id: string;
+  name: string;
+  phone?: string;
+  commissionPerDelivery?: number;
+}
+
+export interface DeliveryZoneOption {
+  id: string;
+  name: string;
+  fee: number;
+  etaMinutes?: number;
+}
+
+export interface EmailBackupConfig {
+  enabled: boolean;
+  connectedEmail?: string;
+  backupOnSettlement: boolean;
+  backupOnShiftClose: boolean;
+  intervalMinutes: 0 | 5 | 15 | 30 | 60;
+  lastEmailBackupAt?: string;
+  lastEmailChecksum?: string;
+  lastError?: string;
+}
+
 export interface ShopConfig {
   shop_id: string;
   name: string;
@@ -66,6 +91,13 @@ export interface ShopConfig {
   taxMode: TaxMode;
   serviceChargePercent?: number;
   deliveryFee?: number;
+  defaultPackagingFee?: number;
+  deliveryZones?: DeliveryZoneOption[];
+  deliveryRiders?: string[];
+  deliveryRiderDirectory?: DeliveryRiderProfile[];
+  openingTime?: string; // HH:MM (e.g. "16:00" for 4:00 PM)
+  closingTime?: string; // HH:MM (e.g. "04:00" for 4:00 AM next calendar day)
+  kdsAutoServeMinutes?: number; // Default 40 min
   receiptHeader: string;
   receiptFooter: string;
   autoLockMinutes: number;
@@ -79,12 +111,20 @@ export interface ShopConfig {
   websiteHeadline?: string;
   websiteAccent?: WebsiteAccentColor;
   websiteCustomDomain?: string;
+  websiteAddress?: string;
+  websiteWebhookToken?: string;
   websiteWhatsapp?: string;
+  whatsappBusinessNumber?: string;
+  whatsappPhoneNumberId?: string;
+  whatsappVerifyToken?: string;
+  autoLandOnlineOrders?: boolean;
   websiteAllowTakeaway?: boolean;
   websiteAllowDelivery?: boolean;
   cloudOwnerEmail?: string;
+  emailBackup?: EmailBackupConfig;
   customBillQrValue?: string;
   customBillQrLabel?: string;
+  customBillQrImageDataUrl?: string;
   license?: ShopLicenseState;
   createdAt: string;
 }
@@ -182,11 +222,27 @@ export interface PaymentSplit {
   reference?: string;
 }
 
+export type DeliveryDispatchStatus = 'pending' | 'out_for_delivery' | 'delivered';
+
 export interface DeliveryInfo {
   customerName: string;
   phone: string;
   address: string;
+  landmark?: string;
+  deliveryInstructions?: string;
+  deliveryPriority?: 'asap' | 'scheduled';
+  scheduledTime?: string;
+  estimatedMinutes?: number;
+  packagingFee?: number;
   riderName: string;
+  riderPhone?: string;
+  zone?: string;
+  dispatchStatus?: DeliveryDispatchStatus;
+  dispatchedAt?: string;
+  deliveredAt?: string;
+  codSettled?: boolean;
+  codSettledAt?: string;
+  codSettledBy?: string;
 }
 
 export interface Order {
@@ -200,6 +256,8 @@ export interface Order {
   guestCount?: number;
   orderNote?: string;
   status: OrderStatus;
+  sourceChannel?: 'pos' | 'website' | 'whatsapp';
+  externalOrderId?: string;
   items: OrderItem[];
   billDiscount?: DiscountRule;
   subtotal: number;
@@ -208,6 +266,7 @@ export interface Order {
   deliveryFeeAmount?: number;
   tipAmount?: number;
   taxTotal: number;
+  roundOffAmount?: number;
   grandTotal: number;
   payments: PaymentSplit[];
   paidTotal: number;
@@ -227,6 +286,22 @@ export interface Order {
   settledAt?: string;
   kotSentAt?: string;
   voidReason?: string;
+  refundedAt?: string;
+  refund?: {
+    amount: number;
+    reason: string;
+    by: string;
+    at: string;
+    method: PaymentMethod;
+  };
+}
+
+export interface TableReservation {
+  guestName: string;
+  phone?: string;
+  partySize: number;
+  timeLabel: string;
+  notes?: string;
 }
 
 export interface FloorTable {
@@ -235,6 +310,10 @@ export interface FloorTable {
   zone: 'Main Hall' | 'Patio' | 'VIP Lounge';
   seats: number;
   status: TableStatus;
+  shape?: 'round' | 'square' | 'booth';
+  currentGuests?: number;
+  assignedWaiterName?: string;
+  reservation?: TableReservation;
   activeOrderId?: string;
   occupiedSince?: string;
 }
@@ -254,6 +333,37 @@ export interface KdsTicket {
   startedAt?: string;
   readyAt?: string;
   servedAt?: string;
+  autoServed?: boolean;
+}
+
+export interface ShiftOpeningPayments {
+  cash: number;
+  bank: number;
+  card: number;
+  online: number;
+}
+
+export interface ShiftClosingSummary {
+  grossSales: number;
+  cashSales: number;
+  cardSales: number;
+  bankSales: number;
+  onlineSales: number;
+  deliveryFees: number;
+  taxCollected: number;
+  totalExpenses: number;
+  netProfit: number;
+  settledOrders: number;
+  voidedOrders: number;
+}
+
+export interface ShiftCashMovement {
+  id: string;
+  type: 'in' | 'out';
+  amount: number;
+  reason: string;
+  by: string;
+  at: string;
 }
 
 export interface ShiftSession {
@@ -261,13 +371,23 @@ export interface ShiftSession {
   openedByUserId: string;
   openedByName: string;
   openedAt: string;
+  businessDateKey?: string;
+  shiftLabel?: string;
+  registerName?: string;
   openingFloat: number;
+  openingPayments?: ShiftOpeningPayments;
+  openingNote?: string;
+  cashTopUps?: number;
   cashPayouts: number;
+  cashMovements?: ShiftCashMovement[];
   closedAt?: string;
   closedByName?: string;
+  closingNote?: string;
   countedCash?: number;
   expectedCash?: number;
   variance?: number;
+  totalRevenueAtClose?: number;
+  closingSummary?: ShiftClosingSummary;
   status: 'open' | 'closed';
 }
 
@@ -371,24 +491,52 @@ export interface AuditLogEntry {
     | 'ORDER_HELD'
     | 'ITEM_VOIDED'
     | 'ORDER_VOIDED'
+    | 'ORDER_REFUNDED'
     | 'DISCOUNT_APPLIED'
     | 'TABLE_TRANSFERRED'
     | 'TABLE_MERGED'
     | 'STOCK_RESTOCKED'
+    | 'STOCK_ADJUSTED'
+    | 'MENU_IMPORTED'
     | 'EXPENSE_LOGGED'
     | 'SHIFT_OPENED'
     | 'SHIFT_CLOSED'
     | 'BACKUP_EXPORTED'
     | 'BACKUP_RESTORED'
+    | 'EMAIL_BACKUP_SENT'
+    | 'EMAIL_BACKUP_RESTORED'
     | 'CLOUD_SYNC_PUSH'
     | 'CLOUD_SYNC_PULL'
     | 'SETTINGS_UPDATED'
+    | 'ORDER_DELIVERY_UPDATED'
+    | 'RIDER_COD_SETTLED'
+    | 'KDS_AUTO_SERVED'
+    | 'REMOTE_PRINT_QUEUED'
+    | 'REMOTE_PRINT_COMPLETED'
     | 'STAFF_CREATED'
     | 'STAFF_UPDATED'
     | 'STAFF_DELETED'
     | 'LICENSE_ACTIVATED'
     | 'LICENSE_REVOKED';
   details: string;
+}
+
+export type StockAdjustmentReason = 'purchase' | 'wastage' | 'damage' | 'audit' | 'sale' | 'refund';
+
+export interface StockAdjustmentEntry {
+  id: string;
+  menuItemId: string;
+  itemName: string;
+  sku: string;
+  delta: number;
+  previousQty: number;
+  newQty: number;
+  reason: StockAdjustmentReason;
+  note?: string;
+  supplierName?: string;
+  costPrice?: number;
+  recordedBy: string;
+  createdAt: string;
 }
 
 export interface CloudSyncConfig {
@@ -401,20 +549,34 @@ export interface CloudSyncConfig {
 
 export type AutoBackupTriggerReason =
   | 'settlement'
+  | 'shift_open'
   | 'shift_close'
+  | 'void_refund'
+  | 'catalog_change'
+  | 'app_hide'
+  | 'online_retry'
   | 'scheduled'
   | 'manual'
-  | 'pre_restore';
+  | 'pre_restore'
+  | 'restore_sync';
 
 export interface AutoBackupSettings {
   enabled: boolean;
   intervalMinutes: 0 | 1 | 5 | 15 | 30 | 60;
   backupOnSettlement: boolean;
+  backupOnShiftOpen?: boolean;
   backupOnShiftClose: boolean;
+  backupOnCatalogChange?: boolean;
+  backupOnAppHide?: boolean;
+  autoRetryOnReconnect?: boolean;
   maxLocalSnapshots: number;
   lastAutoBackupAt?: string;
   lastAutoBackupReason?: AutoBackupTriggerReason;
   lastAutoBackupChecksum?: string;
+  lastDiskBackupAt?: string;
+  lastFirebaseBackupAt?: string;
+  pendingCloudRetry?: boolean;
+  pendingEmailRetry?: boolean;
 }
 
 export interface AutoBackupSnapshotRecord {
@@ -458,6 +620,7 @@ export interface ShopDatabase {
   customers: CustomerProfile[];
   printers: PrinterSettings;
   auditLogs: AuditLogEntry[];
+  stockAdjustments?: StockAdjustmentEntry[];
   cloudSync: CloudSyncConfig;
   autoBackup?: AutoBackupSettings;
   nextTokenNumber: number;
@@ -479,4 +642,41 @@ export interface DiskAutoBackupStatus {
   lastWrittenAt?: string;
   lastFiles: string[];
   supported: boolean;
+}
+
+export type PrintStationRole = 'counter_host' | 'mobile_client';
+
+export interface PrintStationConfig {
+  deviceId: string;
+  deviceName: string;
+  role: PrintStationRole;
+  autoPrintRemoteBills: boolean;
+  autoPrintRemoteKots: boolean;
+  autoRoutePrintsToCounter: boolean;
+}
+
+export type RemotePrintJobStatus = 'pending' | 'printing' | 'printed' | 'failed';
+
+export type RemotePrintJobType = 'customer_receipt' | 'kitchen_kot' | 'delivery_slip';
+
+export interface RemotePrintJob {
+  jobId: string;
+  shopId: string;
+  ownerUid: string;
+  sourceDeviceId: string;
+  sourceDeviceName: string;
+  jobType: RemotePrintJobType;
+  targetPrinter: 'customer' | 'kot';
+  status: RemotePrintJobStatus;
+  orderNumber?: string;
+  tokenNumber?: number;
+  copies?: number;
+  orderSnapshotJson?: string;
+  textPayload: string;
+  errorMessage?: string;
+  printedByDevice?: string;
+  printedAtIso?: string;
+  createdAtIso?: string;
+  /** Epoch ms of createdAt, resolved by the Firestore subscribers (server timestamp may be pending). */
+  createdAtMs?: number;
 }

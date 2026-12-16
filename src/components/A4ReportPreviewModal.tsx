@@ -11,13 +11,17 @@ import type {
 } from '../types/pos';
 import {
   computeCustomRangeBreakdown,
+  computeDeliveryAnalytics,
   computeSalesAnalytics,
   computeShiftFinancials,
   formatMoney,
+  getBusinessDayWindowLabel,
   roundMoney,
 } from '../core/posEngine';
 import { exportFullReportWorkbook } from '../services/excelExportService';
 import { playPosBeep } from '../services/soundService';
+
+type A4SheetTab = 'summary' | 'ledger' | 'shifts' | 'inventory' | 'delivery';
 
 interface A4ReportPreviewModalProps {
   shop: ShopConfig;
@@ -28,10 +32,9 @@ interface A4ReportPreviewModalProps {
   categories: Category[];
   menuItems: MenuItem[];
   periodLabel: string;
+  initialSheet?: A4SheetTab;
   onClose: () => void;
 }
-
-type A4SheetTab = 'summary' | 'ledger' | 'shifts' | 'inventory';
 
 export const A4ReportPreviewModal: React.FC<A4ReportPreviewModalProps> = ({
   shop,
@@ -42,15 +45,17 @@ export const A4ReportPreviewModal: React.FC<A4ReportPreviewModalProps> = ({
   categories,
   menuItems,
   periodLabel,
+  initialSheet = 'summary',
   onClose,
 }) => {
-  const [activeSheet, setActiveSheet] = useState<A4SheetTab>('summary');
+  const [activeSheet, setActiveSheet] = useState<A4SheetTab>(initialSheet);
   const [exporting, setExporting] = useState(false);
 
   const analytics = useMemo(() => computeSalesAnalytics(orders), [orders]);
+  const deliveryAnalytics = useMemo(() => computeDeliveryAnalytics(orders), [orders]);
   const rangeBreakdown = useMemo(
-    () => computeCustomRangeBreakdown(orders, expenses),
-    [orders, expenses]
+    () => computeCustomRangeBreakdown(orders, expenses, undefined, undefined, shop),
+    [orders, expenses, shop]
   );
   const settledOrders = useMemo(() => orders.filter((o) => o.status === 'settled'), [orders]);
   const totalTax = useMemo(
@@ -104,19 +109,20 @@ export const A4ReportPreviewModal: React.FC<A4ReportPreviewModalProps> = ({
                 A4 Accounting Sheet &amp; Excel Workbook
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                ISO A4 (210 × 297 mm) print-ready layout · 4 formatted worksheets with SUM formulas
+                ISO A4 (210 × 297 mm) print-ready layout · 5 formatted worksheets with SUM formulas
               </p>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <div className="flex items-center gap-1 p-1 bubble-dock rounded-full">
+            <div className="flex flex-wrap items-center gap-1 p-1 bubble-dock rounded-full">
               {(
                 [
                   { id: 'summary', label: '1. Summary (A4)' },
                   { id: 'ledger', label: '2. Orders (Landscape)' },
                   { id: 'shifts', label: '3. Shifts & Exp' },
                   { id: 'inventory', label: '4. Inventory' },
+                  { id: 'delivery', label: '5. Delivery & Riders' },
                 ] as const
               ).map((tab) => (
                 <button
@@ -197,6 +203,8 @@ export const A4ReportPreviewModal: React.FC<A4ReportPreviewModalProps> = ({
                       ? 'Itemized Orders Ledger'
                       : activeSheet === 'shifts'
                       ? 'Shift Register & Expenses'
+                      : activeSheet === 'delivery'
+                      ? 'Delivery & Rider Analytics Report'
                       : 'Menu & Stock Valuation'}
                   </div>
                 </div>
@@ -220,7 +228,7 @@ export const A4ReportPreviewModal: React.FC<A4ReportPreviewModalProps> = ({
               </div>
               <div className="bg-slate-100 border-b-2 border-[#1E40AF] px-4 py-1.5 text-[11px] font-bold text-slate-900 flex flex-wrap items-center justify-between gap-2">
                 <span>
-                  Period: {periodLabel} · Currency: {shop.currency} ({shop.taxRate}% {shop.taxMode})
+                  Period: {periodLabel} · Hours: {getBusinessDayWindowLabel(shop)} · Currency: {shop.currency} ({shop.taxRate}% {shop.taxMode})
                 </span>
                 <span className="font-mono font-semibold text-slate-700">
                   Prepared by {currentUser.name} · {new Date().toLocaleString()}
@@ -628,6 +636,180 @@ export const A4ReportPreviewModal: React.FC<A4ReportPreviewModalProps> = ({
                     })}
                   </tbody>
                 </table>
+              </div>
+            )}
+
+            {/* SHEET 5: DELIVERY & RIDERS ANALYTICS */}
+            {activeSheet === 'delivery' && (
+              <div className="space-y-5 text-xs">
+                <div>
+                  <div className="bg-[#1E40AF] text-white font-bold px-3 py-1.5 text-[11px]">
+                    1. Delivery Operations Overview
+                  </div>
+                  <table className="w-full border-collapse border border-slate-300">
+                    <tbody>
+                      <tr>
+                        <td className="py-1.5 px-2.5 border border-slate-300 font-semibold">Total Delivery Orders</td>
+                        <td className="py-1.5 px-2.5 border border-slate-300 font-mono font-bold text-right">
+                          {deliveryAnalytics.totalOrders} ({deliveryAnalytics.settledCount} settled / {deliveryAnalytics.activeCount} active)
+                        </td>
+                        <td className="py-1.5 px-2.5 border border-slate-300 font-semibold">Gross Delivery Sales</td>
+                        <td className="py-1.5 px-2.5 border border-slate-300 font-mono font-bold text-right">
+                          {formatMoney(deliveryAnalytics.grossSales, shop.currency)}
+                        </td>
+                      </tr>
+                      <tr className="bg-slate-50">
+                        <td className="py-1.5 px-2.5 border border-slate-300 font-semibold">Delivery Charges Collected</td>
+                        <td className="py-1.5 px-2.5 border border-slate-300 font-mono font-bold text-right">
+                          {formatMoney(deliveryAnalytics.totalDeliveryFees, shop.currency)}
+                        </td>
+                        <td className="py-1.5 px-2.5 border border-slate-300 font-semibold">Avg Delivery Ticket</td>
+                        <td className="py-1.5 px-2.5 border border-slate-300 font-mono font-bold text-right">
+                          {formatMoney(deliveryAnalytics.avgTicket, shop.currency)}
+                        </td>
+                      </tr>
+                      <tr>
+                        <td className="py-1.5 px-2.5 border border-slate-300 font-semibold">Cash Collected (COD)</td>
+                        <td className="py-1.5 px-2.5 border border-slate-300 font-mono font-bold text-right">
+                          {formatMoney(deliveryAnalytics.cashCollected, shop.currency)}
+                        </td>
+                        <td className="py-1.5 px-2.5 border border-slate-300 font-semibold">Digital / Open COD Due</td>
+                        <td className="py-1.5 px-2.5 border border-slate-300 font-mono font-bold text-right">
+                          {formatMoney(deliveryAnalytics.digitalCollected, shop.currency)} / {formatMoney(deliveryAnalytics.pendingCodTotal, shop.currency)}
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+
+                <div>
+                  <div className="bg-[#1E40AF] text-white font-bold px-3 py-1.5 text-[11px]">
+                    2. Delivery Boy / Rider Performance Breakdown
+                  </div>
+                  <table className="w-full border-collapse border border-slate-300">
+                    <thead>
+                      <tr className="bg-[#1E293B] text-white text-[11px]">
+                        <th className="py-1.5 px-2.5 text-left border border-slate-600">Delivery Boy</th>
+                        <th className="py-1.5 px-2.5 text-left border border-slate-600">Order Numbers</th>
+                        <th className="py-1.5 px-2.5 text-right border border-slate-600">Deliveries</th>
+                        <th className="py-1.5 px-2.5 text-center border border-slate-600">Pend / Out / Done</th>
+                        <th className="py-1.5 px-2.5 text-right border border-slate-600">Deliv Fees</th>
+                        <th className="py-1.5 px-2.5 text-right border border-slate-600">Cash (COD)</th>
+                        <th className="py-1.5 px-2.5 text-right border border-slate-600">Digital</th>
+                        <th className="py-1.5 px-2.5 text-right border border-slate-600">Total Sales</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {deliveryAnalytics.riders.length === 0 ? (
+                        <tr>
+                          <td colSpan={8} className="py-4 text-center text-slate-500 border border-slate-300">
+                            No delivery orders in selected period.
+                          </td>
+                        </tr>
+                      ) : (
+                        <>
+                          {deliveryAnalytics.riders.map((r, i) => (
+                            <tr key={r.riderName} className={i % 2 === 1 ? 'bg-slate-50' : ''}>
+                              <td className="py-1.5 px-2.5 border border-slate-300 font-bold">{r.riderName}</td>
+                              <td className="py-1.5 px-2.5 border border-slate-300 font-mono text-[10px] text-slate-700 max-w-[200px]">
+                                {r.orderNumbers.length > 0 ? r.orderNumbers.join(', ') : '—'}
+                              </td>
+                              <td className="py-1.5 px-2.5 border border-slate-300 text-right font-mono font-bold">
+                                {r.totalDeliveries}
+                              </td>
+                              <td className="py-1.5 px-2.5 border border-slate-300 text-center font-mono">
+                                {r.pendingCount} / {r.outForDeliveryCount} / {r.deliveredCount}
+                              </td>
+                              <td className="py-1.5 px-2.5 border border-slate-300 text-right font-mono">
+                                {formatMoney(r.totalDeliveryCharges, shop.currency)}
+                              </td>
+                              <td className="py-1.5 px-2.5 border border-slate-300 text-right font-mono">
+                                {formatMoney(r.cashCollected, shop.currency)}
+                              </td>
+                              <td className="py-1.5 px-2.5 border border-slate-300 text-right font-mono">
+                                {formatMoney(r.digitalCollected, shop.currency)}
+                              </td>
+                              <td className="py-1.5 px-2.5 border border-slate-300 text-right font-mono font-bold">
+                                {formatMoney(r.totalSales, shop.currency)}
+                              </td>
+                            </tr>
+                          ))}
+                          <tr className="bg-blue-50 font-bold">
+                            <td className="py-1.5 px-2.5 border border-slate-300">TOTAL</td>
+                            <td className="py-1.5 px-2.5 border border-slate-300 font-mono text-[10px]">
+                              {deliveryAnalytics.totalOrders} orders
+                            </td>
+                            <td className="py-1.5 px-2.5 border border-slate-300 text-right font-mono">
+                              {deliveryAnalytics.totalOrders}
+                            </td>
+                            <td className="py-1.5 px-2.5 border border-slate-300 text-center font-mono">
+                              {deliveryAnalytics.pendingCount} / {deliveryAnalytics.outForDeliveryCount} / {deliveryAnalytics.deliveredCount}
+                            </td>
+                            <td className="py-1.5 px-2.5 border border-slate-300 text-right font-mono">
+                              {formatMoney(deliveryAnalytics.totalDeliveryFees, shop.currency)}
+                            </td>
+                            <td className="py-1.5 px-2.5 border border-slate-300 text-right font-mono">
+                              {formatMoney(deliveryAnalytics.cashCollected, shop.currency)}
+                            </td>
+                            <td className="py-1.5 px-2.5 border border-slate-300 text-right font-mono">
+                              {formatMoney(deliveryAnalytics.digitalCollected, shop.currency)}
+                            </td>
+                            <td className="py-1.5 px-2.5 border border-slate-300 text-right font-mono">
+                              {formatMoney(deliveryAnalytics.grossSales, shop.currency)}
+                            </td>
+                          </tr>
+                        </>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+
+                <div>
+                  <div className="bg-[#1E40AF] text-white font-bold px-3 py-1.5 text-[11px]">
+                    3. Delivery Orders Dispatch Log ({deliveryAnalytics.orders.length})
+                  </div>
+                  <table className="w-full border-collapse border border-slate-300 text-[10.5px]">
+                    <thead>
+                      <tr className="bg-[#1E293B] text-white">
+                        <th className="py-1.5 px-2 text-left border border-slate-600">Order #</th>
+                        <th className="py-1.5 px-2 text-left border border-slate-600">Customer &amp; Phone</th>
+                        <th className="py-1.5 px-2 text-left border border-slate-600">Zone / Address</th>
+                        <th className="py-1.5 px-2 text-left border border-slate-600">Rider</th>
+                        <th className="py-1.5 px-2 text-center border border-slate-600">Status</th>
+                        <th className="py-1.5 px-2 text-right border border-slate-600">Deliv Fee</th>
+                        <th className="py-1.5 px-2 text-right border border-slate-600">Total</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {deliveryAnalytics.orders.map((ord, idx) => (
+                        <tr key={ord.id} className={idx % 2 === 1 ? 'bg-slate-50' : ''}>
+                          <td className="py-1.5 px-2 font-mono font-bold border border-slate-300">
+                            {ord.orderNumber} #{String(ord.tokenNumber).padStart(3, '0')}
+                          </td>
+                          <td className="py-1.5 px-2 border border-slate-300">
+                            {ord.deliveryInfo?.customerName || ord.customerName || 'Guest'}
+                            {(ord.deliveryInfo?.phone || ord.customerPhone) ? ` · ${ord.deliveryInfo?.phone || ord.customerPhone}` : ''}
+                          </td>
+                          <td className="py-1.5 px-2 border border-slate-300">
+                            {[ord.deliveryInfo?.zone, ord.deliveryInfo?.address].filter(Boolean).join(' · ') || '—'}
+                          </td>
+                          <td className="py-1.5 px-2 border border-slate-300 font-semibold">
+                            {ord.deliveryInfo?.riderName || 'Unassigned'}
+                          </td>
+                          <td className="py-1.5 px-2 border border-slate-300 text-center uppercase font-bold">
+                            {(ord.deliveryInfo?.dispatchStatus || (ord.status === 'settled' ? 'delivered' : 'pending')).replace(/_/g, ' ')}
+                          </td>
+                          <td className="py-1.5 px-2 border border-slate-300 text-right font-mono">
+                            {formatMoney(ord.deliveryFeeAmount || 0, shop.currency)}
+                          </td>
+                          <td className="py-1.5 px-2 border border-slate-300 text-right font-mono font-bold">
+                            {formatMoney(ord.grandTotal, shop.currency)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
               </div>
             )}
             <div className="pt-3 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono text-slate-500">

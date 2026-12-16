@@ -8,7 +8,6 @@ import {
   Download,
   ExternalLink,
   Globe,
-  KeyRound,
   Link2,
   QrCode,
   RefreshCw,
@@ -17,11 +16,13 @@ import {
   UploadCloud,
   X,
 } from 'lucide-react';
-import { signInWithGooglePopup } from '../firebase';
+import { formatCloudAuthError, signInWithGooglePopup } from '../firebase';
+import { AuthDomainFixHint } from './AuthDomainFixHint';
 import {
   sanitizeWebsiteSlug,
   syncShopToFirestore,
 } from '../services/firebaseSyncService';
+import { isMasterLicenseProvider } from '../services/licenseService';
 import {
   deriveShopWebsiteSlug,
   type ShopRegistryEntry,
@@ -29,12 +30,6 @@ import {
 import type { ShopConfig, ShopDatabase, WebsiteAccentColor } from '../types/pos';
 import { playPosBeep } from '../services/soundService';
 import { buildShopWebsiteUrl, getAppBaseHttpOrigin } from '../services/shopUrlService';
-import {
-  buildWebsiteOrderSnippets,
-  ensureWebsiteApiKey,
-  revokeWebsiteApiKey,
-  rotateWebsiteApiKey,
-} from '../services/websiteOrderApiService';
 
 interface WebsiteSetupModalProps {
   db: ShopDatabase;
@@ -65,15 +60,22 @@ export const WebsiteSetupModal: React.FC<WebsiteSetupModalProps> = ({
   onRecordCloudSync,
   onClose,
 }) => {
-  const [setupTab, setSetupTab] = useState<'identity' | 'connect' | 'devices' | 'api'>('identity');
+  const isProvider = isMasterLicenseProvider(cloudUser);
+  const [setupTab, setSetupTab] = useState<'identity' | 'connect' | 'devices'>('identity');
   const [slug, setSlug] = useState(
     db.shop.websiteSlug || deriveShopWebsiteSlug(db.shop.name, db.shop.shop_id)
   );
   const [headline, setHeadline] = useState(db.shop.websiteHeadline || db.shop.name);
   const [tagline, setTagline] = useState(db.shop.tagline || '');
   const [accent, setAccent] = useState<WebsiteAccentColor>(db.shop.websiteAccent || 'blue');
-  const [customDomain, setCustomDomain] = useState(db.shop.websiteCustomDomain || '');
-  const [whatsapp, setWhatsapp] = useState(db.shop.websiteWhatsapp || db.shop.phone || '');
+  const [customDomain, setCustomDomain] = useState(
+    db.shop.websiteAddress || db.shop.websiteCustomDomain || ''
+  );
+  const [whatsapp, setWhatsapp] = useState(
+    db.shop.whatsappBusinessNumber || db.shop.websiteWhatsapp || db.shop.phone || ''
+  );
+  const [whatsappPhoneId, setWhatsappPhoneId] = useState(db.shop.whatsappPhoneNumberId || '');
+  const [autoLandOrders, setAutoLandOrders] = useState(db.shop.autoLandOnlineOrders !== false);
   const [deliveryFee, setDeliveryFee] = useState(String(db.shop.deliveryFee ?? 0));
   const [allowTakeaway, setAllowTakeaway] = useState(db.shop.websiteAllowTakeaway !== false);
   const [allowDelivery, setAllowDelivery] = useState(db.shop.websiteAllowDelivery !== false);
@@ -83,10 +85,12 @@ export const WebsiteSetupModal: React.FC<WebsiteSetupModalProps> = ({
   const [errorMessage, setErrorMessage] = useState('');
   const [copiedKey, setCopiedKey] = useState('');
   const [qrDataUrl, setQrDataUrl] = useState('');
-  const [websiteApiKey, setWebsiteApiKey] = useState<string | null>(null);
-  const [keyBusy, setKeyBusy] = useState(false);
-  const [keyLoaded, setKeyLoaded] = useState(false);
-  const [revealApiKey, setRevealApiKey] = useState(false);
+  const [webhookMeta, setWebhookMeta] = useState<{
+    webhookUrl: string;
+    whatsappWebhookUrl: string;
+    shopKey: string;
+    embedSnippet: string;
+  } | null>(null);
 
   // Reset form when active shop changes
   useEffect(() => {
@@ -94,17 +98,35 @@ export const WebsiteSetupModal: React.FC<WebsiteSetupModalProps> = ({
     setHeadline(db.shop.websiteHeadline || db.shop.name);
     setTagline(db.shop.tagline || '');
     setAccent(db.shop.websiteAccent || 'blue');
-    setCustomDomain(db.shop.websiteCustomDomain || '');
-    setWhatsapp(db.shop.websiteWhatsapp || db.shop.phone || '');
+    setCustomDomain(db.shop.websiteAddress || db.shop.websiteCustomDomain || '');
+    setWhatsapp(db.shop.whatsappBusinessNumber || db.shop.websiteWhatsapp || db.shop.phone || '');
+    setWhatsappPhoneId(db.shop.whatsappPhoneNumberId || '');
+    setAutoLandOrders(db.shop.autoLandOnlineOrders !== false);
     setDeliveryFee(String(db.shop.deliveryFee ?? 0));
     setAllowTakeaway(db.shop.websiteAllowTakeaway !== false);
     setAllowDelivery(db.shop.websiteAllowDelivery !== false);
     setStatusMessage('');
     setErrorMessage('');
-    setWebsiteApiKey(null);
-    setKeyLoaded(false);
-    setRevealApiKey(false);
   }, [db.shop]);
+
+  useEffect(() => {
+    if (!isProvider) return;
+    fetch(`/api/integrations/shop-config/${encodeURIComponent(db.shop.shop_id)}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d?.ok) {
+          setWebhookMeta({
+            webhookUrl: d.webhookUrl || '',
+            whatsappWebhookUrl: d.whatsappWebhookUrl || '',
+            shopKey: d.shopKey || db.shop.websiteWebhookToken || '',
+            embedSnippet: d.embedSnippet || '',
+          });
+        }
+      })
+      .catch(() => {
+        // Ignore offline environments
+      });
+  }, [isProvider, db.shop.shop_id, db.shop.websiteWebhookToken]);
 
   const cleanSlug = useMemo(
     () => sanitizeWebsiteSlug(slug, db.shop.name, db.shop.shop_id),
@@ -123,63 +145,6 @@ export const WebsiteSetupModal: React.FC<WebsiteSetupModalProps> = ({
   );
   const embedShopUrl = `${origin}/?website=${encodeURIComponent(cleanSlug)}&embed=1`;
   const analyticsUrl = `${origin}/?mode=analytics`;
-
-  const apiSnippets = useMemo(
-    () => (websiteApiKey ? buildWebsiteOrderSnippets(db.shop.shop_id, websiteApiKey, origin) : null),
-    [websiteApiKey, db.shop.shop_id, origin]
-  );
-
-  // Load (first time only) this shop's website -> POS API key when the API tab opens
-  useEffect(() => {
-    if (setupTab !== 'api' || keyLoaded) return;
-    let alive = true;
-    setKeyBusy(true);
-    ensureWebsiteApiKey(db.shop.shop_id)
-      .then((key) => {
-        if (alive) setWebsiteApiKey(key);
-      })
-      .finally(() => {
-        if (alive) {
-          setKeyLoaded(true);
-          setKeyBusy(false);
-        }
-      });
-    return () => {
-      alive = false;
-    };
-  }, [setupTab, keyLoaded, db.shop.shop_id]);
-
-  const handleRotateApiKey = async () => {
-    setKeyBusy(true);
-    const next = await rotateWebsiteApiKey(db.shop.shop_id);
-    setKeyBusy(false);
-    if (next) {
-      setWebsiteApiKey(next);
-      setRevealApiKey(true);
-      playPosBeep('settle');
-      setStatusMessage('New API key generated. Update your website code with the new key.');
-      setErrorMessage('');
-    } else {
-      playPosBeep('error');
-      setErrorMessage('Could not rotate the key. Start the ButterPOS backend (npm run dev) and retry.');
-    }
-  };
-
-  const handleRevokeApiKey = async () => {
-    setKeyBusy(true);
-    const ok = await revokeWebsiteApiKey(db.shop.shop_id);
-    setKeyBusy(false);
-    if (ok) {
-      setWebsiteApiKey(null);
-      setKeyLoaded(true);
-      playPosBeep('settle');
-      setStatusMessage('API key revoked. Website orders are blocked until you generate a new key.');
-      setErrorMessage('');
-    } else {
-      playPosBeep('error');
-      setErrorMessage('Could not revoke the key. Start the ButterPOS backend and retry.');
-    }
-  };
 
   useEffect(() => {
     let active = true;
@@ -208,11 +173,14 @@ export const WebsiteSetupModal: React.FC<WebsiteSetupModalProps> = ({
   };
 
   const buildUpdatedShopConfig = (publishedOverride?: boolean): ShopConfig => {
+    const rawAddr = customDomain.trim();
     const cleanDomain =
-      customDomain
-        .trim()
-        .replace(/^https?:\/\//i, '')
-        .replace(/\/+$/, '') || undefined;
+      rawAddr.replace(/^https?:\/\//i, '').replace(/\/+$/, '') || undefined;
+    const normalizedAddr = rawAddr
+      ? /^https?:\/\//i.test(rawAddr)
+        ? rawAddr
+        : `https://${rawAddr}`
+      : undefined;
     return {
       ...db.shop,
       tagline: tagline.trim() || undefined,
@@ -221,9 +189,14 @@ export const WebsiteSetupModal: React.FC<WebsiteSetupModalProps> = ({
       websiteHeadline: headline.trim() || db.shop.name,
       websiteAccent: accent,
       websiteCustomDomain: cleanDomain,
-      website: db.shop.website || cleanDomain,
+      websiteAddress: normalizedAddr,
+      website: normalizedAddr || db.shop.website || cleanDomain,
       billPartnerDomain: db.shop.billPartnerDomain || 'trivoxsolutions.online',
       websiteWhatsapp: whatsapp.trim() || undefined,
+      whatsappBusinessNumber: whatsapp.trim() || undefined,
+      whatsappPhoneNumberId: whatsappPhoneId.trim() || undefined,
+      autoLandOnlineOrders: autoLandOrders,
+      websiteWebhookToken: webhookMeta?.shopKey || db.shop.websiteWebhookToken,
       websiteAllowTakeaway: allowTakeaway,
       websiteAllowDelivery: allowDelivery,
       websitePublished:
@@ -231,17 +204,50 @@ export const WebsiteSetupModal: React.FC<WebsiteSetupModalProps> = ({
     };
   };
 
-  const handleSaveLocalOnly = (e: React.FormEvent) => {
+  const registerWithServer = async (nextShop: ShopConfig) => {
+    try {
+      const res = await fetch('/api/integrations/register-shop', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          shopId: nextShop.shop_id,
+          shopName: nextShop.name,
+          websiteSlug: nextShop.websiteSlug,
+          websiteAddress: nextShop.websiteAddress || '',
+          websiteCustomDomain: nextShop.websiteCustomDomain || '',
+          websiteWebhookToken: nextShop.websiteWebhookToken,
+          whatsappBusinessNumber: nextShop.whatsappBusinessNumber || '',
+          whatsappPhoneNumberId: nextShop.whatsappPhoneNumberId || '',
+          autoLandOnlineOrders: nextShop.autoLandOnlineOrders !== false,
+        }),
+      });
+      const data = await res.json();
+      if (res.ok && data?.ok) {
+        setWebhookMeta({
+          webhookUrl: data.webhookUrl || '',
+          whatsappWebhookUrl: data.whatsappWebhookUrl || '',
+          shopKey: data.shopKey || '',
+          embedSnippet: data.embedSnippet || '',
+        });
+        return { ...nextShop, websiteWebhookToken: data.shopKey || nextShop.websiteWebhookToken };
+      }
+    } catch {
+      // Ignore if running in static preview without backend
+    }
+    return nextShop;
+  };
+
+  const handleSaveLocalOnly = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMessage('');
     if (!allowTakeaway && !allowDelivery) {
       setErrorMessage('Enable at least one online order type (Takeaway or Delivery).');
       return;
     }
-    const nextShop = buildUpdatedShopConfig();
+    const nextShop = await registerWithServer(buildUpdatedShopConfig());
     onUpdateShop(nextShop);
     playPosBeep('add');
-    setStatusMessage(`Website settings saved for ${nextShop.name} (/?website=${cleanSlug}).`);
+    setStatusMessage(`Website & WhatsApp connection saved for ${nextShop.name}.`);
   };
 
   const handlePublishOrSync = async (publishState: boolean) => {
@@ -276,9 +282,7 @@ export const WebsiteSetupModal: React.FC<WebsiteSetupModalProps> = ({
       );
     } catch (err) {
       playPosBeep('error');
-      setErrorMessage(
-        err instanceof Error ? err.message : 'Unable to sync storefront website to Firebase.'
-      );
+      setErrorMessage(formatCloudAuthError(err));
     } finally {
       setBusyPublish(false);
     }
@@ -335,6 +339,18 @@ export const WebsiteSetupModal: React.FC<WebsiteSetupModalProps> = ({
         </div>
 
         <div className="flex-1 min-h-0 overflow-y-auto pos-scroll p-6 space-y-6">
+          {!isProvider ? (
+            <div className="rounded-2xl border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 p-8 text-center space-y-3 max-w-md mx-auto my-8">
+              <Globe className="h-10 w-10 text-rose-600 mx-auto" />
+              <h3 className="text-base font-extrabold text-rose-800 dark:text-rose-200">
+                Master Provider Admin Only
+              </h3>
+              <p className="text-xs text-rose-700 dark:text-rose-300 leading-relaxed">
+                Website and WhatsApp integration settings are restricted to the Master Provider Admin account.
+              </p>
+            </div>
+          ) : (
+            <>
           {/* Multi-Shop Website Directory: Shows every shop has its own separate website */}
           <section className="space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -438,6 +454,7 @@ export const WebsiteSetupModal: React.FC<WebsiteSetupModalProps> = ({
           {errorMessage && (
             <div className="rounded-xl border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/50 px-4 py-3 text-xs font-semibold text-rose-800 dark:text-rose-300">
               {errorMessage}
+              <AuthDomainFixHint message={errorMessage} />
             </div>
           )}
 
@@ -475,17 +492,6 @@ export const WebsiteSetupModal: React.FC<WebsiteSetupModalProps> = ({
               }`}
             >
               3. BlissOS / Android &amp; Analytics Setup
-            </button>
-            <button
-              type="button"
-              onClick={() => setSetupTab('api')}
-              className={`px-3.5 py-2 rounded-lg text-xs font-bold transition-colors whitespace-nowrap ${
-                setupTab === 'api'
-                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
-                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
-              }`}
-            >
-              4. Website API Key &rarr; POS Orders
             </button>
           </div>
 
@@ -543,29 +549,43 @@ export const WebsiteSetupModal: React.FC<WebsiteSetupModalProps> = ({
 
                 <label className="space-y-1.5 text-xs">
                   <span className="font-bold text-slate-700 dark:text-slate-200">
-                    Optional Custom Domain (e.g. order.myshop.com)
+                    Bound Website Address / Custom Domain
                   </span>
                   <input
                     type="text"
                     value={customDomain}
                     onChange={(e) => setCustomDomain(e.target.value)}
-                    placeholder="order.butterandember.pk"
-                    maxLength={120}
+                    placeholder="https://order.butterandember.pk"
+                    maxLength={160}
+                    className="w-full h-10 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 text-xs font-mono text-slate-900 dark:text-white"
+                  />
+                </label>
+
+                <label className="space-y-1.5 text-xs">
+                  <span className="font-bold text-slate-700 dark:text-slate-200">
+                    WhatsApp Business Order Phone
+                  </span>
+                  <input
+                    type="text"
+                    value={whatsapp}
+                    onChange={(e) => setWhatsapp(e.target.value)}
+                    placeholder="+923001234567"
+                    maxLength={32}
                     className="w-full h-10 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 text-xs text-slate-900 dark:text-white"
                   />
                 </label>
 
                 <label className="space-y-1.5 text-xs">
                   <span className="font-bold text-slate-700 dark:text-slate-200">
-                    Customer Contact / WhatsApp Phone
+                    Meta WhatsApp Phone Number ID (Optional)
                   </span>
                   <input
                     type="text"
-                    value={whatsapp}
-                    onChange={(e) => setWhatsapp(e.target.value)}
-                    placeholder="+92 300 1234567"
-                    maxLength={32}
-                    className="w-full h-10 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 text-xs text-slate-900 dark:text-white"
+                    value={whatsappPhoneId}
+                    onChange={(e) => setWhatsappPhoneId(e.target.value)}
+                    placeholder="Cloud API Phone Number ID"
+                    maxLength={64}
+                    className="w-full h-10 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 text-xs font-mono text-slate-900 dark:text-white"
                   />
                 </label>
 
@@ -583,6 +603,16 @@ export const WebsiteSetupModal: React.FC<WebsiteSetupModalProps> = ({
                   />
                 </label>
               </div>
+
+              <label className="flex items-center gap-2 text-xs font-bold text-slate-700 dark:text-slate-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={autoLandOrders}
+                  onChange={(e) => setAutoLandOrders(e.target.checked)}
+                  className="h-4 w-4 rounded border-slate-300"
+                />
+                <span>Auto-land incoming Website &amp; WhatsApp orders directly in POS &amp; Kitchen KDS</span>
+              </label>
 
               {/* Theme Accent & Order Channels */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-slate-200/80 dark:border-slate-800">
@@ -792,8 +822,20 @@ export const WebsiteSetupModal: React.FC<WebsiteSetupModalProps> = ({
                   Paste this embed block on any page (for example <code>myshop.com/order</code>) to load {db.shop.name}&apos;s live menu directly inside your existing website:
                 </p>
                 <pre className="rounded-xl bg-slate-950 text-slate-100 p-3 text-[11px] font-mono overflow-x-auto">
-                  {iframeSnippet}
+                  {webhookMeta?.embedSnippet || iframeSnippet}
                 </pre>
+                {webhookMeta && (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2 border-t border-slate-200/80 dark:border-slate-800 text-[11px]">
+                    <div>
+                      <span className="font-bold text-slate-500">Website Webhook URL:</span>
+                      <div className="font-mono text-slate-800 dark:text-slate-200 break-all">{webhookMeta.webhookUrl}</div>
+                    </div>
+                    <div>
+                      <span className="font-bold text-slate-500">WhatsApp Webhook Callback:</span>
+                      <div className="font-mono text-slate-800 dark:text-slate-200 break-all">{webhookMeta.whatsappWebhookUrl}</div>
+                    </div>
+                  </div>
+                )}
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                   <span className="text-[11px] text-slate-500 dark:text-slate-400">
                     Or add an &quot;Order Online&quot; button anywhere on your homepage:
@@ -885,192 +927,7 @@ export const WebsiteSetupModal: React.FC<WebsiteSetupModalProps> = ({
               </div>
             </div>
           )}
-
-          {setupTab === 'api' && (
-            <div className="space-y-4">
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {/* API key card */}
-                <div className="rounded-2xl border border-slate-200 dark:border-slate-800 p-4 space-y-3">
-                  <div className="flex items-center gap-2 text-xs font-extrabold text-slate-900 dark:text-white">
-                    <KeyRound className="h-4 w-4 text-violet-600" />
-                    <span>{db.shop.name} Website Order API Key</span>
-                  </div>
-                  <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-                    Each shop has its own key. Your website&apos;s checkout sends orders straight into this
-                    POS counter (pending queue + Kitchen KDS) — no plugin or middleware needed.
-                  </p>
-
-                  <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3 space-y-2">
-                    <div className="text-[10px] font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400">
-                      POST Endpoint
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <input
-                        type="text"
-                        readOnly
-                        value={`${origin}/api/web-orders/${db.shop.shop_id}`}
-                        className="flex-1 h-9 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 text-[11px] font-mono"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => copyText('api-endpoint', `${origin}/api/web-orders/${db.shop.shop_id}`)}
-                        className="h-9 px-3 rounded-lg border border-slate-300 dark:border-slate-700 text-[11px] font-bold flex items-center gap-1"
-                      >
-                        {copiedKey === 'api-endpoint' ? (
-                          <Check className="h-3 w-3 text-emerald-600" />
-                        ) : (
-                          <Copy className="h-3 w-3" />
-                        )}
-                        <span>{copiedKey === 'api-endpoint' ? 'Copied' : 'Copy'}</span>
-                      </button>
-                    </div>
-
-                    <div className="text-[10px] font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400 pt-1">
-                      Secret API Key (X-API-Key)
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <input
-                        type={revealApiKey ? 'text' : 'password'}
-                        readOnly
-                        value={websiteApiKey || ''}
-                        placeholder={keyBusy ? 'Generating secure key…' : 'Load the key to view it'}
-                        className="flex-1 h-9 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 text-[11px] font-mono"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setRevealApiKey((v) => !v)}
-                        className="h-9 px-3 rounded-lg border border-slate-300 dark:border-slate-700 text-[11px] font-bold"
-                      >
-                        {revealApiKey ? 'Hide' : 'Show'}
-                      </button>
-                      <button
-                        type="button"
-                        disabled={!websiteApiKey || keyBusy}
-                        onClick={() => copyText('api-key', websiteApiKey || '')}
-                        className="h-9 px-3 rounded-lg bg-blue-600 text-white text-[11px] font-bold disabled:opacity-40"
-                      >
-                        {copiedKey === 'api-key' ? 'Copied' : 'Copy Key'}
-                      </button>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-2 pt-1">
-                      <button
-                        type="button"
-                        disabled={keyBusy}
-                        onClick={() => void handleRotateApiKey()}
-                        className="h-8 px-3 rounded-lg border border-slate-300 dark:border-slate-700 text-[11px] font-bold flex items-center gap-1 disabled:opacity-40"
-                      >
-                        <RefreshCw className={`h-3 w-3 ${keyBusy ? 'animate-spin' : ''}`} />
-                        Rotate Key
-                      </button>
-                      <button
-                        type="button"
-                        disabled={keyBusy || !websiteApiKey}
-                        onClick={() => void handleRevokeApiKey()}
-                        className="h-8 px-3 rounded-lg border border-rose-300 text-rose-600 dark:border-rose-900 text-[11px] font-bold disabled:opacity-40"
-                      >
-                        Revoke Key
-                      </button>
-                      {websiteApiKey && (
-                        <span className="text-[11px] text-emerald-600 font-bold">Key active</span>
-                      )}
-                    </div>
-                  </div>
-
-                  <ol className="text-xs text-slate-600 dark:text-slate-400 space-y-1.5 list-decimal pl-4 leading-relaxed">
-                    <li>Copy the endpoint + key into your website&apos;s checkout code (snippet on the right).</li>
-                    <li>When a customer orders, your site POSTs the cart with the key in <code className="font-mono">X-API-Key</code>.</li>
-                    <li>The POS rings a bell — open <strong>Website Orders</strong> and tap Accept to send it to billing + Kitchen KDS.</li>
-                  </ol>
-                </div>
-
-                {/* Snippets card */}
-                <div className="rounded-2xl border border-slate-200 dark:border-slate-800 p-4 space-y-3">
-                  <div className="flex items-center gap-2 text-xs font-extrabold text-slate-900 dark:text-white">
-                    <Code2 className="h-4 w-4 text-blue-600" />
-                    <span>Paste Into Your Website (any framework)</span>
-                  </div>
-
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11px] font-bold text-slate-700 dark:text-slate-300">
-                        JavaScript fetch
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => copyText('api-js', apiSnippets?.fetchSnippet || '')}
-                        className="h-7 px-3 rounded-lg border border-slate-300 dark:border-slate-700 text-[11px] font-bold flex items-center gap-1"
-                      >
-                        {copiedKey === 'api-js' ? (
-                          <Check className="h-3 w-3 text-emerald-600" />
-                        ) : (
-                          <Copy className="h-3 w-3" />
-                        )}
-                        <span>{copiedKey === 'api-js' ? 'Copied' : 'Copy'}</span>
-                      </button>
-                    </div>
-                    <pre className="rounded-xl bg-slate-950 text-slate-100 p-3 text-[11px] font-mono overflow-x-auto max-h-52">
-                      {apiSnippets?.fetchSnippet || '// Open this tab once the POS backend is running to load your key.'}
-                    </pre>
-                  </div>
-
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11px] font-bold text-slate-700 dark:text-slate-300">curl test</span>
-                      <button
-                        type="button"
-                        onClick={() => copyText('api-curl', apiSnippets?.curlSnippet || '')}
-                        className="h-7 px-3 rounded-lg border border-slate-300 dark:border-slate-700 text-[11px] font-bold flex items-center gap-1"
-                      >
-                        {copiedKey === 'api-curl' ? (
-                          <Check className="h-3 w-3 text-emerald-600" />
-                        ) : (
-                          <Copy className="h-3 w-3" />
-                        )}
-                        <span>{copiedKey === 'api-curl' ? 'Copied' : 'Copy'}</span>
-                      </button>
-                    </div>
-                    <pre className="rounded-xl bg-slate-950 text-slate-100 p-3 text-[11px] font-mono overflow-x-auto max-h-40">
-                      {apiSnippets?.curlSnippet || '// curl example loads with your key'}
-                    </pre>
-                  </div>
-
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11px] font-bold text-slate-700 dark:text-slate-300">
-                        HTML checkout button
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => copyText('api-html', apiSnippets?.htmlSnippet || '')}
-                        className="h-7 px-3 rounded-lg border border-slate-300 dark:border-slate-700 text-[11px] font-bold flex items-center gap-1"
-                      >
-                        {copiedKey === 'api-html' ? (
-                          <Check className="h-3 w-3 text-emerald-600" />
-                        ) : (
-                          <Copy className="h-3 w-3" />
-                        )}
-                        <span>{copiedKey === 'api-html' ? 'Copied' : 'Copy'}</span>
-                      </button>
-                    </div>
-                    <pre className="rounded-xl bg-slate-950 text-slate-100 p-3 text-[11px] font-mono overflow-x-auto max-h-40">
-                      {apiSnippets?.htmlSnippet || '// HTML snippet loads with your key'}
-                    </pre>
-                  </div>
-                </div>
-              </div>
-
-              {/* Payload contract */}
-              <div className="rounded-2xl border border-slate-200 dark:border-slate-800 p-4 space-y-2">
-                <div className="text-xs font-extrabold text-slate-900 dark:text-white">
-                  Request &amp; Response Contract
-                </div>
-                <pre className="rounded-xl bg-slate-950 text-slate-100 p-3 text-[11px] font-mono overflow-x-auto">
-                  {apiSnippets?.payloadSpec ||
-                    `POST ${origin}/api/web-orders/${db.shop.shop_id}\nHeaders: Content-Type: application/json, X-API-Key: <your key>`}
-                </pre>
-              </div>
-            </div>
+            </>
           )}
         </div>
       </div>

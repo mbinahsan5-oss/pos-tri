@@ -36,6 +36,8 @@ export const ShopWebsiteQrModal: React.FC<ShopWebsiteQrModalProps> = ({
   const [preferSlugLink, setPreferSlugLink] = useState(false);
   const [copied, setCopied] = useState(false);
   const [qrPngUrl, setQrPngUrl] = useState('');
+  const hasCustomQr = Boolean(shop.customBillQrImageDataUrl);
+  const [showCustomQrMode, setShowCustomQrMode] = useState(hasCustomQr);
 
   const targetUrl = useMemo(
     () =>
@@ -81,6 +83,8 @@ export const ShopWebsiteQrModal: React.FC<ShopWebsiteQrModalProps> = ({
   const fileTag = selectedTable
     ? `${shop.websiteSlug || shop.shop_id}-${selectedTable.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`
     : shop.websiteSlug || shop.shop_id;
+  const activeCustomLabel = (shop.customBillQrLabel || 'Scan Shop QR Code').trim();
+  const activeDownloadUrl = showCustomQrMode && shop.customBillQrImageDataUrl ? shop.customBillQrImageDataUrl : qrPngUrl;
 
   return (
     <div
@@ -98,10 +102,12 @@ export const ShopWebsiteQrModal: React.FC<ShopWebsiteQrModalProps> = ({
             </div>
             <div className="min-w-0">
               <h2 className="text-base font-extrabold text-slate-900 dark:text-white truncate">
-                Scan-to-Website QR Code · {shop.name}
+                {showCustomQrMode ? 'Custom Shop QR & Standee' : 'Scan-to-Website QR Code'} · {shop.name}
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                Anyone scanning this QR code redirects straight to {shop.name}&apos;s online store
+                {showCustomQrMode
+                  ? 'Showing the custom QR image uploaded for this shop (printed on customer bills)'
+                  : `Anyone scanning this QR code redirects straight to ${shop.name}'s online store`}
               </p>
             </div>
           </div>
@@ -132,7 +138,7 @@ export const ShopWebsiteQrModal: React.FC<ShopWebsiteQrModalProps> = ({
                   <img
                     src={shop.logoDataUrl}
                     alt={`${shop.name} logo`}
-                    className="h-12 w-12 rounded-xl object-cover border border-slate-200"
+                    className="h-12 w-12 rounded-xl object-contain bg-white border border-slate-200 p-0.5 grayscale contrast-200"
                   />
                 ) : (
                   <div className="h-11 w-11 rounded-xl bg-slate-900 text-white flex items-center justify-center font-extrabold text-base">
@@ -149,24 +155,38 @@ export const ShopWebsiteQrModal: React.FC<ShopWebsiteQrModalProps> = ({
 
               <div className="py-1">
                 <div className="inline-block p-2 rounded-2xl border border-slate-200 bg-white">
-                  <ReceiptQrSvg value={targetUrl} size={188} className="border-0 rounded-none" />
+                  {showCustomQrMode && shop.customBillQrImageDataUrl ? (
+                    <img
+                      src={shop.customBillQrImageDataUrl}
+                      alt={activeCustomLabel}
+                      className="h-[188px] w-[188px] object-contain [image-rendering:pixelated]"
+                    />
+                  ) : (
+                    <ReceiptQrSvg value={targetUrl} size={188} className="border-0 rounded-none" />
+                  )}
                 </div>
               </div>
 
               <div className="space-y-1">
                 <div className="text-xs font-extrabold uppercase tracking-wider text-slate-950">
-                  {selectedTable
+                  {showCustomQrMode
+                    ? activeCustomLabel
+                    : selectedTable
                     ? `${selectedTable} · Scan to Order`
                     : 'Scan QR to Visit Website'}
                 </div>
                 <div className="text-[10.5px] text-slate-600">
-                  {isRestaurant
+                  {showCustomQrMode
+                    ? (shop.customBillQrValue?.trim() || 'Shop custom payment, menu, review, or WhatsApp QR')
+                    : isRestaurant
                     ? 'Browse live menu, customize items & order instantly'
                     : 'Browse live products, check prices & order online'}
                 </div>
-                <div className="pt-1 font-mono text-[10px] font-bold text-blue-700 break-all">
-                  {targetUrl}
-                </div>
+                {!showCustomQrMode && (
+                  <div className="pt-1 font-mono text-[10px] font-bold text-blue-700 break-all">
+                    {targetUrl}
+                  </div>
+                )}
               </div>
 
               <div className="pt-2 border-t border-dashed border-slate-300 text-[9.5px] font-extrabold tracking-wide text-slate-700 uppercase">
@@ -177,6 +197,40 @@ export const ShopWebsiteQrModal: React.FC<ShopWebsiteQrModalProps> = ({
 
           {/* Controls & Customization */}
           <div className="md:col-span-6 space-y-4">
+            {hasCustomQr && (
+              <div className="space-y-1.5">
+                <span className="text-xs font-bold text-slate-700 dark:text-slate-300">
+                  QR Standee Mode
+                </span>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      playPosBeep('tap');
+                      setShowCustomQrMode(true);
+                    }}
+                    className={`h-10 rounded-xl text-xs font-bold px-3 ${
+                      showCustomQrMode ? 'btn-3d-primary' : 'btn-3d-surface'
+                    }`}
+                  >
+                    Custom Uploaded QR
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      playPosBeep('tap');
+                      setShowCustomQrMode(false);
+                    }}
+                    className={`h-10 rounded-xl text-xs font-bold px-3 ${
+                      !showCustomQrMode ? 'btn-3d-primary' : 'btn-3d-surface'
+                    }`}
+                  >
+                    Website Auto QR
+                  </button>
+                </div>
+              </div>
+            )}
+
             {isRestaurant && tables.length > 0 && (
               <div className="space-y-1.5">
                 <label
@@ -192,6 +246,7 @@ export const ShopWebsiteQrModal: React.FC<ShopWebsiteQrModalProps> = ({
                   onChange={(e) => {
                     playPosBeep('tap');
                     setSelectedTable(e.target.value);
+                    setShowCustomQrMode(false);
                   }}
                   className="w-full h-11 rounded-2xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 text-xs font-bold text-slate-900 dark:text-white"
                 >
@@ -274,16 +329,16 @@ export const ShopWebsiteQrModal: React.FC<ShopWebsiteQrModalProps> = ({
               <div className="rounded-2xl border border-amber-200 dark:border-amber-800 bg-amber-50/90 dark:bg-amber-950/50 px-4 py-3 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2">
                 <Store className="h-4 w-4 shrink-0 mt-0.5" />
                 <span>
-                  Remember to click <strong>Publish This Shop Website Live</strong> in Website Setup so outside phones scanning this QR can view your menu and send orders.
+                  Contact your Trivox provider admin if external mobile storefront publishing has not been enabled for this shop yet.
                 </span>
               </div>
             )}
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2">
-              {qrPngUrl && (
+              {activeDownloadUrl && (
                 <a
-                  href={qrPngUrl}
-                  download={`${fileTag}-website-qr.png`}
+                  href={activeDownloadUrl}
+                  download={`${fileTag}-${showCustomQrMode ? 'custom' : 'website'}-qr.png`}
                   onClick={() => playPosBeep('add')}
                   className="h-11 px-4 rounded-full btn-3d-surface text-xs font-bold flex items-center justify-center gap-2"
                 >

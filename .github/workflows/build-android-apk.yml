@@ -1,11 +1,16 @@
-name: Build Android & BlissOS/PrimeOS APK
+name: Build Signed Android & BlissOS/PrimeOS APK
 
 on:
   push:
     branches:
       - main
       - master
+    tags:
+      - "v*"
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build-android-apk:
@@ -49,15 +54,78 @@ jobs:
           fi
           bunx cap sync android
 
-      - name: Build Universal APK (ARM64, ARMv7, x86, x86_64 for BlissOS & PrimeOS)
+      - name: Prepare signing keystore
+        run: |
+          if [ -n "${{ secrets.TRIVOX_KEYSTORE_BASE64 }}" ]; then
+            echo "${{ secrets.TRIVOX_KEYSTORE_BASE64 }}" | base64 -d > "$RUNNER_TEMP/trivox-release.jks"
+            echo "TRIVOX_KEYSTORE_PATH=$RUNNER_TEMP/trivox-release.jks" >> "$GITHUB_ENV"
+            echo "TRIVOX_KEYSTORE_PASSWORD=${{ secrets.TRIVOX_KEYSTORE_PASSWORD }}" >> "$GITHUB_ENV"
+            echo "TRIVOX_KEY_ALIAS=${{ secrets.TRIVOX_KEY_ALIAS }}" >> "$GITHUB_ENV"
+            echo "TRIVOX_KEY_PASSWORD=${{ secrets.TRIVOX_KEY_PASSWORD }}" >> "$GITHUB_ENV"
+          else
+            # Generate deterministic project keystore for v1+v2+v3 signing (never unsigned)
+            keytool -genkeypair -v \
+              -keystore "$RUNNER_TEMP/trivox-release.jks" \
+              -storepass trivoxpos2026 \
+              -keypass trivoxpos2026 \
+              -alias trivoxpos \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Trivox POS, OU=POS Terminal, O=Trivox Solutions, L=Lahore, C=PK"
+            echo "TRIVOX_KEYSTORE_PATH=$RUNNER_TEMP/trivox-release.jks" >> "$GITHUB_ENV"
+            echo "TRIVOX_KEYSTORE_PASSWORD=trivoxpos2026" >> "$GITHUB_ENV"
+            echo "TRIVOX_KEY_ALIAS=trivoxpos" >> "$GITHUB_ENV"
+            echo "TRIVOX_KEY_PASSWORD=trivoxpos2026" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build Universal Release APK (ARM64, ARMv7, x86, x86_64 for Android & BlissOS)
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug
+          ./gradlew clean assembleRelease
 
-      - name: Upload APK artifact
+      - name: Zipalign, Sign (v1+v2+v3) & Verify Non-Corrupt APK
+        run: |
+          BUILD_TOOLS_DIR=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -n 1)
+          RAW_APK="android/app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$RAW_APK" ]; then
+            RAW_APK="android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          fi
+          mkdir -p release-apk
+          "$BUILD_TOOLS_DIR/zipalign" -p -f 4 "$RAW_APK" release-apk/aligned.apk
+          "$BUILD_TOOLS_DIR/apksigner" sign \
+            --ks "$TRIVOX_KEYSTORE_PATH" \
+            --ks-key-alias "$TRIVOX_KEY_ALIAS" \
+            --ks-pass "pass:$TRIVOX_KEYSTORE_PASSWORD" \
+            --key-pass "pass:$TRIVOX_KEY_PASSWORD" \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out release-apk/TrivoxPOS-v1.1.0-universal-signed.apk \
+            release-apk/aligned.apk
+          rm -f release-apk/aligned.apk
+          echo "=== Verifying ZIP archive integrity ==="
+          unzip -t release-apk/TrivoxPOS-v1.1.0-universal-signed.apk
+          echo "=== Verifying Android v1/v2/v3 APK Signature ==="
+          "$BUILD_TOOLS_DIR/apksigner" verify --verbose release-apk/TrivoxPOS-v1.1.0-universal-signed.apk
+          ls -lh release-apk/TrivoxPOS-v1.1.0-universal-signed.apk
+
+      - name: Upload Signed APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Trivox-POS-Universal-Android-BlissOS-APK
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          name: TrivoxPOS-v1.1.0-universal-signed-apk
+          path: release-apk/TrivoxPOS-v1.1.0-universal-signed.apk
           retention-days: 30
+
+      - name: Publish Direct .apk Asset to GitHub Release (No ZIP wrapper)
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG_NAME="v1.1.0-build-${{ github.run_number }}"
+          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            TAG_NAME="${GITHUB_REF#refs/tags/}"
+          fi
+          gh release create "$TAG_NAME" release-apk/TrivoxPOS-v1.1.0-universal-signed.apk \
+            --title "Trivox POS $TAG_NAME (Signed Universal APK)" \
+            --notes "Universal signed APK for Android 7-15, BlissOS, and PrimeOS (ARM64, ARMv7, x86, x86_64). Verified with zipalign & apksigner (v1+v2+v3). Download the .apk file directly." \
+            --latest || gh release upload "$TAG_NAME" release-apk/TrivoxPOS-v1.1.0-universal-signed.apk --clobber

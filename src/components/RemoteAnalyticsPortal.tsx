@@ -20,7 +20,16 @@ import {
   TrendingUp,
   UploadCloud,
 } from 'lucide-react';
-import { signInWithGooglePopup, signOutCloud } from '../firebase';
+import {
+  checkOriginReachable,
+  formatCloudAuthError,
+  getMobileAuthBridgeOrigin,
+  isNativeMobileShell,
+  setMobileAuthBridgeOrigin,
+  signInWithGooglePopup,
+  signOutCloud,
+} from '../firebase';
+import { AuthDomainFixHint } from './AuthDomainFixHint';
 import {
   downloadCloudBackupJson,
   fetchCloudBackupSnapshots,
@@ -28,14 +37,23 @@ import {
   fetchCloudShopOrders,
   fetchOwnerCloudShops,
   pushCloudBackupSnapshotToFirestore,
+  subscribeLatestShopCloudBackup,
+  subscribeLiveShopCloudOrders,
+  subscribeOwnerCloudShops,
   syncShopToFirestore,
   type CloudBackupRecord,
   type CloudExpenseRecord,
   type CloudOrderRecord,
   type CloudShopSummary,
 } from '../services/firebaseSyncService';
-import { formatMoney } from '../core/posEngine';
-import type { ShopDatabase } from '../types/pos';
+import {
+  formatMoney,
+  getBusinessDateKey,
+  getBusinessDayWindowLabel,
+  getPreviousBusinessDateKey,
+  parseBusinessDateBounds,
+} from '../core/posEngine';
+import type { ShopConfig, ShopDatabase } from '../types/pos';
 import { playPosBeep } from '../services/soundService';
 
 interface RemoteAnalyticsPortalProps {
@@ -53,6 +71,7 @@ export const RemoteAnalyticsPortal: React.FC<RemoteAnalyticsPortalProps> = ({
 }) => {
   const [shops, setShops] = useState<CloudShopSummary[]>([]);
   const [selectedShopId, setSelectedShopId] = useState<string>('');
+  const [shopOnlyScope, setShopOnlyScope] = useState<boolean>(Boolean(localDb));
   const [orders, setOrders] = useState<CloudOrderRecord[]>([]);
   const [expenses, setExpenses] = useState<CloudExpenseRecord[]>([]);
   const [backups, setBackups] = useState<CloudBackupRecord[]>([]);
@@ -64,6 +83,11 @@ export const RemoteAnalyticsPortal: React.FC<RemoteAnalyticsPortalProps> = ({
   const [portalTab, setPortalTab] = useState<'overview' | 'orders' | 'backups'>('overview');
   const [channelFilter, setChannelFilter] = useState<'all' | 'dine_in' | 'takeaway' | 'delivery'>('all');
   const [paymentFilter, setPaymentFilter] = useState<'all' | 'cash' | 'card' | 'bank' | 'online'>('all');
+  const nativeAndroid = useMemo(() => isNativeMobileShell(), []);
+  const [authBridgeUrlDraft, setAuthBridgeUrlDraft] = useState(() =>
+    getMobileAuthBridgeOrigin()
+  );
+  const [testingBridgeUrl, setTestingBridgeUrl] = useState(false);
 
   const loadShopDetails = async (shopId: string) => {
     const [ordList, expList, bkpList] = await Promise.all([
@@ -102,31 +126,108 @@ export const RemoteAnalyticsPortal: React.FC<RemoteAnalyticsPortalProps> = ({
   };
 
   useEffect(() => {
-    if (authReady && cloudUser) {
-      void loadCloudData(cloudUser, localDb?.shop.shop_id);
-    }
+    if (!authReady || !cloudUser) return;
+    setLoading(true);
+    setErrorMsg('');
+    const unsubShops = subscribeOwnerCloudShops(
+      cloudUser,
+      (list) => {
+        setShops(list);
+        setLoading(false);
+        setSelectedShopId((prev) => {
+          if (prev && list.some((s) => s.shopId === prev)) return prev;
+          if (localDb?.shop.shop_id && list.some((s) => s.shopId === localDb.shop.shop_id)) {
+            return localDb.shop.shop_id;
+          }
+          return list[0]?.shopId || '';
+        });
+      },
+      (err) => {
+        setLoading(false);
+        setErrorMsg(err instanceof Error ? err.message : 'Could not subscribe to cloud shops.');
+      }
+    );
+    return unsubShops;
   }, [authReady, cloudUser, localDb?.shop.shop_id]);
+
+  // Live orders, expenses & newest backup listener for the active cloud branch
+  useEffect(() => {
+    if (!authReady || !cloudUser || !selectedShopId) return;
+    const unsubOrders = subscribeLiveShopCloudOrders(
+      selectedShopId,
+      cloudUser,
+      (liveOrders) => setOrders(liveOrders),
+      (err) => setErrorMsg(err instanceof Error ? err.message : 'Could not stream live orders.')
+    );
+    const unsubBackup = subscribeLatestShopCloudBackup(selectedShopId, cloudUser, (latestBkp) => {
+      setBackups((prev) => {
+        const rest = prev.filter((b) => b.backupId !== latestBkp.backupId);
+        return [latestBkp, ...rest].sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
+      });
+    });
+    void fetchCloudShopExpenses(selectedShopId)
+      .then((expList) => setExpenses(expList))
+      .catch(() => {});
+    void fetchCloudBackupSnapshots(selectedShopId)
+      .then((bkpList) => setBackups(bkpList))
+      .catch(() => {});
+
+    return () => {
+      unsubOrders();
+      unsubBackup();
+    };
+  }, [authReady, cloudUser, selectedShopId]);
 
   const handleSelectShop = async (shopId: string) => {
     setSelectedShopId(shopId);
-    setLoading(true);
     setErrorMsg('');
-    try {
-      await loadShopDetails(shopId);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed loading shop orders.');
-    } finally {
-      setLoading(false);
-    }
   };
 
   const handleGoogleSignIn = async () => {
     playPosBeep('tap');
     setErrorMsg('');
+    setStatusMsg('');
+    if (nativeAndroid) {
+      setMobileAuthBridgeOrigin(authBridgeUrlDraft);
+    }
     try {
       await signInWithGooglePopup();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Google sign-in was cancelled or failed.');
+      setErrorMsg(formatCloudAuthError(err));
+    }
+  };
+
+  const handleSaveAndTestAuthOrigin = async () => {
+    playPosBeep('tap');
+    setErrorMsg('');
+    setStatusMsg('');
+    if (!authBridgeUrlDraft.trim()) {
+      setMobileAuthBridgeOrigin('');
+      playPosBeep('settle');
+      setStatusMsg(
+        'Cleared custom URL. Android will automatically use its built-in Google Sign-In bridge.'
+      );
+      return;
+    }
+    const saved = setMobileAuthBridgeOrigin(authBridgeUrlDraft);
+    if (!saved) {
+      setErrorMsg(
+        'Enter a valid https:// POS Web URL first (example: https://your-pos-site.web.app) or leave blank for Auto.'
+      );
+      return;
+    }
+    setAuthBridgeUrlDraft(saved);
+    setTestingBridgeUrl(true);
+    const ok = await checkOriginReachable(saved);
+    setTestingBridgeUrl(false);
+    if (ok) {
+      playPosBeep('settle');
+      setStatusMsg(`Verified! ${saved} is reachable (HTTP 200) for Google Sign-In.`);
+    } else {
+      playPosBeep('error');
+      setErrorMsg(
+        `Could not reach ${saved} (Page Not Found or offline). Clear the box to use the built-in Android Google Sign-In bridge automatically.`
+      );
     }
   };
 
@@ -155,25 +256,73 @@ export const RemoteAnalyticsPortal: React.FC<RemoteAnalyticsPortalProps> = ({
     }
   };
 
+  const visibleShops = useMemo(() => {
+    if (shopOnlyScope && localDb) {
+      const match = shops.filter((s) => s.shopId === localDb.shop.shop_id);
+      if (match.length > 0) return match;
+    }
+    return shops;
+  }, [shops, shopOnlyScope, localDb]);
+
+  useEffect(() => {
+    if (shopOnlyScope && localDb && cloudUser && selectedShopId !== localDb.shop.shop_id) {
+      const hasCurrentShop = shops.some((s) => s.shopId === localDb.shop.shop_id);
+      if (hasCurrentShop) {
+        void handleSelectShop(localDb.shop.shop_id);
+      }
+    }
+  }, [shopOnlyScope, localDb, cloudUser, shops, selectedShopId]);
+
   const selectedShop = useMemo(
-    () => shops.find((s) => s.shopId === selectedShopId) || null,
-    [shops, selectedShopId]
+    () => visibleShops.find((s) => s.shopId === selectedShopId) || visibleShops[0] || null,
+    [visibleShops, selectedShopId]
   );
+
+  const selectedShopHoursConfig = useMemo<Pick<ShopConfig, 'openingTime' | 'closingTime'> | undefined>(() => {
+    if (!selectedShop) return localDb?.shop;
+    return {
+      openingTime: selectedShop.openingTime || localDb?.shop.openingTime,
+      closingTime: selectedShop.closingTime || localDb?.shop.closingTime,
+    };
+  }, [selectedShop, localDb?.shop.openingTime, localDb?.shop.closingTime]);
+
+  const businessDayWindowLabel = useMemo(
+    () => getBusinessDayWindowLabel(selectedShopHoursConfig),
+    [selectedShopHoursConfig]
+  );
+
+  const todayBusinessBounds = useMemo(() => {
+    const todayKey = getBusinessDateKey(new Date(), selectedShopHoursConfig);
+    const { startMs, endMs } = parseBusinessDateBounds(todayKey, todayKey, selectedShopHoursConfig);
+    const prevKey = getPreviousBusinessDateKey(todayKey);
+    const yestBounds = parseBusinessDateBounds(prevKey, prevKey, selectedShopHoursConfig);
+    return {
+      todayKey,
+      startMs,
+      endMs,
+      yesterdayStartMs: yestBounds.startMs,
+      yesterdayEndMs: yestBounds.endMs,
+    };
+  }, [selectedShopHoursConfig]);
 
   const filteredOrdersByDate = useMemo(() => {
     if (dateFilter === 'all') return orders;
     const now = Date.now();
-    const cutoff =
-      dateFilter === 'today'
-        ? new Date().setHours(0, 0, 0, 0)
-        : dateFilter === '7d'
-        ? now - 7 * 86400000
-        : now - 30 * 86400000;
+    if (dateFilter === 'today') {
+      const startMs = todayBusinessBounds.startMs ?? 0;
+      const endMs = todayBusinessBounds.endMs ?? Number.MAX_SAFE_INTEGER;
+      return orders.filter((o) => {
+        if (o.businessDateKey && o.businessDateKey === todayBusinessBounds.todayKey) return true;
+        const ms = Date.parse(o.orderCreatedAt);
+        return !Number.isNaN(ms) && ms >= startMs && ms <= endMs;
+      });
+    }
+    const cutoff = dateFilter === '7d' ? now - 7 * 86400000 : now - 30 * 86400000;
     return orders.filter((o) => {
       const ms = Date.parse(o.orderCreatedAt);
       return !Number.isNaN(ms) && ms >= cutoff;
     });
-  }, [orders, dateFilter]);
+  }, [orders, dateFilter, todayBusinessBounds]);
 
   const filteredOrders = useMemo(() => {
     return filteredOrdersByDate.filter((o) => {
@@ -196,7 +345,7 @@ export const RemoteAnalyticsPortal: React.FC<RemoteAnalyticsPortalProps> = ({
     const avg = settled.length > 0 ? rev / settled.length : 0;
     const cutoffMs =
       dateFilter === 'today'
-        ? new Date().setHours(0, 0, 0, 0)
+        ? todayBusinessBounds.startMs ?? 0
         : dateFilter === '7d'
         ? Date.now() - 7 * 86400000
         : dateFilter === '30d'
@@ -212,13 +361,13 @@ export const RemoteAnalyticsPortal: React.FC<RemoteAnalyticsPortalProps> = ({
             })
             .reduce((s, e) => s + Number(e.amount || 0), 0);
 
-    const todayStart = new Date().setHours(0, 0, 0, 0);
-    const yesterdayStart = todayStart - 86400000;
+    const yStart = todayBusinessBounds.yesterdayStartMs ?? 0;
+    const yEnd = todayBusinessBounds.yesterdayEndMs ?? -1;
     const yesterdayRev = orders
       .filter((o) => {
         if (o.status !== 'settled') return false;
         const ms = Date.parse(o.orderCreatedAt);
-        return !Number.isNaN(ms) && ms >= yesterdayStart && ms < todayStart;
+        return !Number.isNaN(ms) && ms >= yStart && ms <= yEnd;
       })
       .reduce((s, o) => s + Number(o.grandTotal || 0), 0);
 
@@ -250,10 +399,10 @@ export const RemoteAnalyticsPortal: React.FC<RemoteAnalyticsPortalProps> = ({
       channelTotals,
       channelCounts,
     };
-  }, [filteredOrdersByDate, expenses, orders, dateFilter]);
+  }, [filteredOrdersByDate, expenses, orders, dateFilter, todayBusinessBounds]);
 
   return (
-    <div className="min-h-screen w-full flex flex-col">
+    <div className="min-h-dvh w-full flex flex-col">
       {/* Mobile-Ready Top Portal Header */}
       <header className="min-h-16 glass-bubble-panel border-x-0 border-t-0 px-4 sm:px-5 py-2 flex flex-wrap items-center justify-between gap-2 shrink-0 z-10">
         <div className="flex items-center gap-2.5 min-w-0">
@@ -326,6 +475,7 @@ export const RemoteAnalyticsPortal: React.FC<RemoteAnalyticsPortalProps> = ({
         {errorMsg && (
           <div className="rounded-2xl border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/60 px-4 py-3 text-xs font-semibold text-rose-700 dark:text-rose-300">
             {errorMsg}
+            <AuthDomainFixHint message={errorMsg} />
           </div>
         )}
         {statusMsg && (
@@ -353,6 +503,35 @@ export const RemoteAnalyticsPortal: React.FC<RemoteAnalyticsPortalProps> = ({
               <LogIn className="h-4 w-4" />
               <span>Continue with Google Account</span>
             </button>
+
+            {nativeAndroid && (
+              <div className="mt-4 pt-4 border-t border-slate-200/70 dark:border-slate-800 text-left space-y-2.5">
+                <div className="text-xs font-extrabold text-slate-800 dark:text-slate-200">
+                  Android App · Google Sign-In Bridge (Built-in Auto)
+                </div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                  Leave blank to use Android&apos;s built-in Chrome sign-in bridge automatically (zero external website needed). Optional: enter your own live HTTPS POS URL below.
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  <input
+                    type="url"
+                    aria-label="Hosted POS Web URL"
+                    value={authBridgeUrlDraft}
+                    onChange={(e) => setAuthBridgeUrlDraft(e.target.value)}
+                    placeholder="Auto (Built-in APK Bridge) or https://your-pos.web.app"
+                    className="flex-1 min-w-[200px] h-10 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 text-xs font-mono text-slate-900 dark:text-white"
+                  />
+                  <button
+                    type="button"
+                    disabled={testingBridgeUrl}
+                    onClick={() => void handleSaveAndTestAuthOrigin()}
+                    className="h-10 px-4 rounded-xl btn-3d-surface text-xs font-bold shrink-0"
+                  >
+                    {testingBridgeUrl ? 'Checking...' : 'Save & Test URL'}
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         ) : shops.length === 0 && !loading ? (
           <div className="glass-bubble-panel rounded-[28px] p-8 text-center max-w-xl mx-auto mt-6 space-y-4">
@@ -385,16 +564,33 @@ export const RemoteAnalyticsPortal: React.FC<RemoteAnalyticsPortalProps> = ({
                 <div className="flex flex-wrap items-center gap-2 min-w-0">
                   <select
                     aria-label="Select Cloud Branch"
+                    disabled={shopOnlyScope && Boolean(localDb)}
                     value={selectedShopId}
                     onChange={(e) => void handleSelectShop(e.target.value)}
-                    className="h-10 rounded-full border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-4 text-xs sm:text-sm font-bold text-slate-900 dark:text-white max-w-full"
+                    className="h-10 rounded-full border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-4 text-xs sm:text-sm font-bold text-slate-900 dark:text-white max-w-full disabled:opacity-90"
                   >
-                    {shops.map((s) => (
+                    {visibleShops.map((s) => (
                       <option key={s.shopId} value={s.shopId}>
                         {s.name} ({s.branch} · {s.shopId})
                       </option>
                     ))}
                   </select>
+                  {localDb && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        playPosBeep('tap');
+                        setShopOnlyScope((prev) => !prev);
+                      }}
+                      className={`h-9 px-3 rounded-full text-[11px] font-bold border transition-all ${
+                        shopOnlyScope
+                          ? 'bg-emerald-50 dark:bg-emerald-950/60 border-emerald-300 dark:border-emerald-700 text-emerald-700 dark:text-emerald-300'
+                          : 'btn-3d-surface text-slate-700 dark:text-slate-200'
+                      }`}
+                    >
+                      {shopOnlyScope ? 'Isolated: This Shop Only' : `Viewing All Branches (${shops.length})`}
+                    </button>
+                  )}
                   {selectedShop?.updatedAtMs && (
                     <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
                       Synced {new Date(selectedShop.updatedAtMs).toLocaleTimeString()}
@@ -466,7 +662,7 @@ export const RemoteAnalyticsPortal: React.FC<RemoteAnalyticsPortalProps> = ({
                     ))}
                   </div>
                   <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                    Auto-saved every 1 min to Google account
+                    Day Hours: <strong className="text-slate-700 dark:text-slate-200">{businessDayWindowLabel}</strong> · Live auto-sync active
                   </span>
                 </div>
               )}

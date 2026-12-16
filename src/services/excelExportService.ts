@@ -11,11 +11,14 @@ import type {
 } from '../types/pos';
 import {
   computeCustomRangeBreakdown,
+  computeDeliveryAnalytics,
   computeSalesAnalytics,
   computeShiftFinancials,
+  getBusinessDayWindowLabel,
   roundMoney,
   type ShiftFinancials,
 } from '../core/posEngine';
+import { exportBinaryFileWithAndroidSupport } from './backupService';
 
 const BRAND_NAVY = 'FF0F172A';
 const BRAND_BLUE = 'FF1E40AF';
@@ -156,15 +159,13 @@ function styleTableHeaderRow(row: ExcelJS.Row, colCount: number, rightAlignedCol
 
 async function downloadWorkbook(wb: ExcelJS.Workbook, filename: string): Promise<void> {
   const buffer = await wb.xlsx.writeBuffer();
-  const blob = new Blob([buffer], {
-    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-  });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  a.click();
-  URL.revokeObjectURL(url);
+  const bytes = new Uint8Array(buffer);
+  exportBinaryFileWithAndroidSupport(
+    bytes,
+    filename,
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    true
+  );
 }
 
 export interface FullReportExportParams {
@@ -194,7 +195,7 @@ export async function exportFullReportWorkbook({
 
   const currFmt = currencyFmt(shop.currency);
   const analytics = computeSalesAnalytics(orders);
-  const rangeBreakdown = computeCustomRangeBreakdown(orders, expenses);
+  const rangeBreakdown = computeCustomRangeBreakdown(orders, expenses, undefined, undefined, shop);
   const settledOrders = orders.filter((o) => o.status === 'settled');
   const totalTax = roundMoney(settledOrders.reduce((s, o) => s + o.taxTotal, 0));
   const totalDiscount = roundMoney(settledOrders.reduce((s, o) => s + o.discountTotal, 0));
@@ -220,7 +221,7 @@ export async function exportFullReportWorkbook({
     4,
     shop,
     'EXECUTIVE SALES & PROFIT SUMMARY (A4)',
-    `Reporting Period: ${periodLabel}`,
+    `Reporting Period: ${periodLabel} · Hours: ${getBusinessDayWindowLabel(shop)}`,
     `${currentUser.name} (${currentUser.role})`
   );
 
@@ -801,6 +802,146 @@ export async function exportFullReportWorkbook({
     }
   }
 
+  // ===========================================================================
+  // WORKSHEET 5: DELIVERY & RIDERS ANALYTICS (Landscape)
+  // ===========================================================================
+  const deliveryStats = computeDeliveryAnalytics(orders);
+  const wsDel = wb.addWorksheet('Delivery & Riders', {
+    views: [{ state: 'frozen', ySplit: 5 }],
+  });
+  wsDel.columns = [
+    { width: 22 },
+    { width: 15 },
+    { width: 28 },
+    { width: 13 },
+    { width: 11 },
+    { width: 11 },
+    { width: 17 },
+    { width: 17 },
+    { width: 16 },
+    { width: 17 },
+  ];
+  applyA4PageSetup(wsDel, 'landscape', shop, 'Delivery & Riders Analytics', 0, '5:5');
+
+  let delRow = addCorporateBanner(
+    wsDel,
+    10,
+    shop,
+    'DELIVERY & RIDER PERFORMANCE REPORT (A4)',
+    `Period: ${periodLabel} · Hours: ${getBusinessDayWindowLabel(shop)} · Currency: ${shop.currency}`,
+    currentUser.name
+  );
+
+  styleSectionHeading(wsDel, delRow++, 10, '1. Delivery Boy / Rider Leaderboard');
+  const riderHdr = wsDel.getRow(delRow++);
+  riderHdr.values = [
+    'Delivery Boy / Rider',
+    'Rider Phone',
+    'Order Numbers',
+    'Total Deliveries',
+    'Settled',
+    'Active',
+    `Deliv Charges (${shop.currency})`,
+    `Open COD Due (${shop.currency})`,
+    `Digital (${shop.currency})`,
+    `Total Sales (${shop.currency})`,
+  ];
+  styleTableHeaderRow(riderHdr, 10, [4, 5, 6, 7, 8, 9, 10]);
+
+  const riderDataStart = delRow;
+  deliveryStats.riders.forEach((r, idx) => {
+    const row = wsDel.getRow(delRow++);
+    row.height = r.orderNumbers.length > 3 ? 28 : 20;
+    row.values = [
+      r.riderName,
+      r.riderPhone || '—',
+      r.orderNumbers.length > 0 ? r.orderNumbers.join(', ') : '—',
+      r.totalDeliveries,
+      r.settledDeliveries,
+      r.activeDeliveries,
+      r.totalDeliveryCharges,
+      r.unsettledCodTotal,
+      r.digitalCollected,
+      r.totalSales,
+    ];
+    for (let c = 1; c <= 10; c++) {
+      const cell = row.getCell(c);
+      cell.font = { name: 'Calibri', size: 10, bold: c === 1 || c === 10, color: { argb: BRAND_NAVY } };
+      if (idx % 2 === 1) cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: ZEBRA_BG } };
+      cell.border = THIN_BORDER;
+      cell.alignment = { vertical: 'middle', horizontal: c <= 3 ? 'left' : 'right', wrapText: c === 3 };
+      if (c >= 4 && c <= 6) cell.numFmt = '#,##0';
+      if (c >= 7) cell.numFmt = currFmt;
+    }
+  });
+  const riderDataEnd = Math.max(riderDataStart, delRow - 1);
+  if (deliveryStats.riders.length > 0) {
+    const rTot = wsDel.getRow(delRow++);
+    rTot.height = 22;
+    rTot.values = [
+      'TOTAL',
+      '',
+      `${deliveryStats.totalOrders} orders`,
+      { formula: `SUM(D${riderDataStart}:D${riderDataEnd})`, result: deliveryStats.totalOrders },
+      { formula: `SUM(E${riderDataStart}:E${riderDataEnd})`, result: deliveryStats.settledCount },
+      { formula: `SUM(F${riderDataStart}:F${riderDataEnd})`, result: deliveryStats.activeCount },
+      { formula: `SUM(G${riderDataStart}:G${riderDataEnd})`, result: deliveryStats.totalDeliveryFees },
+      {
+        formula: `SUM(H${riderDataStart}:H${riderDataEnd})`,
+        result: roundMoney(deliveryStats.riders.reduce((s, r) => s + r.unsettledCodTotal, 0)),
+      },
+      { formula: `SUM(I${riderDataStart}:I${riderDataEnd})`, result: deliveryStats.digitalCollected },
+      { formula: `SUM(J${riderDataStart}:J${riderDataEnd})`, result: deliveryStats.grossSales },
+    ];
+    for (let c = 1; c <= 10; c++) {
+      const cell = rTot.getCell(c);
+      cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: BRAND_NAVY } };
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: TOTAL_BG } };
+      cell.border = TOTAL_BORDER;
+      cell.alignment = { vertical: 'middle', horizontal: c <= 3 ? 'left' : 'right' };
+      if (c >= 4 && c <= 6) cell.numFmt = '#,##0';
+      if (c >= 7) cell.numFmt = currFmt;
+    }
+  }
+
+  delRow += 1;
+  styleSectionHeading(wsDel, delRow++, 8, '2. Delivery Orders Dispatch Log');
+  const delOrdHdr = wsDel.getRow(delRow++);
+  delOrdHdr.values = [
+    'Order #',
+    'Customer',
+    'Phone',
+    'Zone / Area',
+    'Address',
+    'Rider',
+    `Deliv Fee (${shop.currency})`,
+    `Order Total (${shop.currency})`,
+  ];
+  styleTableHeaderRow(delOrdHdr, 8, [7, 8]);
+
+  deliveryStats.orders.forEach((ord, idx) => {
+    const row = wsDel.getRow(delRow++);
+    row.height = 20;
+    row.values = [
+      `${ord.orderNumber} (#${String(ord.tokenNumber).padStart(3, '0')})`,
+      ord.deliveryInfo?.customerName || ord.customerName || 'Guest',
+      ord.deliveryInfo?.phone || ord.customerPhone || '',
+      ord.deliveryInfo?.zone || '',
+      ord.deliveryInfo?.address || '',
+      ord.deliveryInfo?.riderName || 'Unassigned',
+      ord.deliveryFeeAmount || 0,
+      ord.grandTotal,
+    ];
+    for (let c = 1; c <= 8; c++) {
+      const cell = row.getCell(c);
+      cell.font = { name: 'Calibri', size: 9.5, bold: c === 1 || c === 8, color: { argb: BRAND_NAVY } };
+      if (idx % 2 === 1) cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: ZEBRA_BG } };
+      cell.border = THIN_BORDER;
+      cell.alignment = { vertical: 'middle', horizontal: c >= 7 ? 'right' : 'left' };
+      if (c >= 7) cell.numFmt = currFmt;
+    }
+  });
+
   const dateStamp = new Date().toISOString().slice(0, 10);
   await downloadWorkbook(wb, `TrivoxPOS_${shop.shop_id}_A4_Executive_Report_${dateStamp}.xlsx`);
 }
@@ -831,27 +972,51 @@ export async function exportShiftZWorkbook(params: {
   hdr.values = ['Line Item', 'Reference', 'Category', `Amount (${shop.currency})`];
   styleTableHeaderRow(hdr, 4, [4]);
 
-  const rows: Array<[string, string, string, number]> = [
-    ['Settled Orders Count', `${financials.settledOrderCount} paid`, 'Volume', financials.grossSales],
-    ['Cash Sales (Net)', 'Counter Drawer', 'Tender', financials.cashSales],
-    ['Card / POS Terminal Sales', 'Bank Settlement', 'Tender', financials.cardSales],
-    ['Online / Raast Transfers', 'Digital Wallet', 'Tender', financials.onlineSales],
-    ['Tax Collected', `${shop.taxRate}% ${shop.taxMode}`, 'Tax', financials.taxCollected],
-    ['Opening Cash Float', 'Start of Shift', 'Drawer', shift.openingFloat],
-    ['Drawer Petty Payouts', 'Cash Drops', 'Deduction', -shift.cashPayouts],
-    ['Drawer Expenses Paid', `${expenses.filter((e) => e.paidFromDrawer).length} items`, 'Expense', -financials.drawerExpenses],
-    ['Expected Drawer Cash', 'Reconciliation Target', 'Balance', financials.expectedDrawerCash],
-    ['Net Profit (Sales − Expenses)', `${expenses.length} total exp`, 'Bottom Line', financials.netProfit],
+  const totalRev = shift.totalRevenueAtClose ?? financials.grossSales;
+  const rows: Array<{ row: [string, string, string, number]; highlight?: boolean }> = [
+    { row: ['Opening Cash Float', 'Counter Drawer', 'Opening', shift.openingFloat] },
+    { row: ['Opening Bank Balance', 'Start of Shift', 'Opening', shift.openingPayments?.bank || 0] },
+    { row: ['Opening Card Balance', 'Start of Shift', 'Opening', shift.openingPayments?.card || 0] },
+    { row: ['Opening Online Wallet', 'Start of Shift', 'Opening', shift.openingPayments?.online || 0] },
+    { row: ['Opening Payments Total', shift.openingNote || 'All opening balances', 'Opening', financials.openingPaymentsTotal] },
+    { row: ['Settled Orders Count', `${financials.settledOrderCount} paid`, 'Volume', totalRev] },
+    { row: ['Cash Sales (Net)', 'Counter Drawer', 'Tender', financials.cashSales] },
+    { row: ['Card / POS Terminal Sales', 'Bank Settlement', 'Tender', financials.cardSales] },
+    { row: ['Bank Transfer Sales', 'Direct Bank', 'Tender', financials.bankSales] },
+    { row: ['Online / Raast Transfers', 'Digital Wallet', 'Tender', financials.onlineSales] },
+    { row: ['Delivery Charges Collected', 'Courier Fees', 'Delivery', financials.deliveryFees] },
+    { row: ['Tax Collected', `${shop.taxRate}% ${shop.taxMode}`, 'Tax', financials.taxCollected] },
+    { row: ['Drawer Petty Payouts', 'Cash Drops', 'Deduction', -shift.cashPayouts] },
+    { row: ['Drawer Expenses Paid', `${expenses.filter((e) => e.paidFromDrawer).length} items`, 'Expense', -financials.drawerExpenses] },
+    { row: ['Total Revenue (Shift Close)', `${financials.settledOrderCount} settled`, 'Revenue', totalRev], highlight: true },
+    { row: ['Expected Drawer Cash', 'Reconciliation Target', 'Balance', financials.expectedDrawerCash], highlight: true },
+    ...(typeof shift.countedCash === 'number'
+      ? [
+          { row: ['Counted Drawer Cash', shift.closedByName || 'Cashier', 'Balance', shift.countedCash] as [string, string, string, number] },
+          {
+            row: [
+              'Cash Drawer Variance',
+              (shift.variance ?? roundMoney(shift.countedCash - financials.expectedDrawerCash)) >= 0
+                ? 'Overage / Balanced'
+                : 'Shortage',
+              'Variance',
+              shift.variance ?? roundMoney(shift.countedCash - financials.expectedDrawerCash),
+            ] as [string, string, string, number],
+            highlight: true,
+          },
+        ]
+      : []),
+    { row: ['Net Profit (Sales − Expenses)', `${expenses.length} total exp`, 'Bottom Line', financials.netProfit], highlight: true },
   ];
 
-  rows.forEach((item, idx) => {
+  rows.forEach((entry, idx) => {
     const r = ws.getRow(rowPtr++);
     r.height = 21;
-    r.values = item;
+    r.values = entry.row;
     for (let c = 1; c <= 4; c++) {
       const cell = r.getCell(c);
-      cell.font = { name: 'Calibri', size: 10, bold: idx >= 8 || c === 4, color: { argb: BRAND_NAVY } };
-      if (idx >= 8) {
+      cell.font = { name: 'Calibri', size: 10, bold: Boolean(entry.highlight) || c === 4, color: { argb: BRAND_NAVY } };
+      if (entry.highlight) {
         cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: TOTAL_BG } };
         cell.border = TOTAL_BORDER;
       } else {

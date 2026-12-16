@@ -4,6 +4,8 @@ import {
   Banknote,
   Bike,
   ChefHat,
+  ChevronDown,
+  ChevronLeft,
   Clock,
   CreditCard,
   Edit3,
@@ -37,6 +39,7 @@ import {
 import type {
   Category,
   CustomerProfile,
+  DeliveryDispatchStatus,
   DeliveryInfo,
   DiscountRule,
   FloorTable,
@@ -46,21 +49,29 @@ import type {
   OrderItem,
   OrderType,
   PaymentSplit,
+  PrintStationConfig,
   PrinterSettings,
+  RemotePrintJobType,
   SavedPrinterProfile,
+  ShiftOpeningPayments,
+  ShiftSession,
   ShopConfig,
   StaffUser,
 } from '../types/pos';
 import {
+  computeActiveShiftTodaySummary,
   computeCartTotals,
   computeItemLineTotals,
   findCatalogItemByScan,
   formatCustomerReceiptText,
+  formatDeliveryDispatchSlipText,
   formatKitchenKotText,
   formatMoney,
+  formatTodayBillsSummaryText,
+  getBusinessDateKey,
   hasPermission,
   isItemExpiringSoon,
-  toLocalDateKey,
+  roundMoney,
 } from '../core/posEngine';
 import { playPosBeep } from '../services/soundService';
 import {
@@ -89,12 +100,30 @@ interface PosTerminalViewProps {
   menuItems: MenuItem[];
   tables: FloorTable[];
   orders: Order[];
+  shifts?: ShiftSession[];
   kdsTickets: KdsTicket[];
   customers: CustomerProfile[];
   printers: PrinterSettings;
+  printStation?: PrintStationConfig;
+  /** True only when this device is signed into a verified Google cloud account — relay prints require it. */
+  canRelayPrints?: boolean;
+  onEnqueueRemotePrint?: (params: {
+    jobType: RemotePrintJobType;
+    targetPrinter: 'customer' | 'kot';
+    order?: Order;
+    textPayload: string;
+  }) => Promise<{ ok: boolean; message: string }>;
+  onQuickOpenShift?: (
+    openingFloat: number,
+    openingPayments?: ShiftOpeningPayments,
+    openingNote?: string,
+    meta?: { shiftLabel?: string; registerName?: string }
+  ) => void;
   nextTokenNumber: number;
   activeTableOrderId?: string;
   onClearActiveTableOrder: () => void;
+  preselectedFloorTable?: { tableId: string; guests?: number };
+  onClearPreselectedFloorTable?: () => void;
   onToggleFavoriteItem: (menuItemId: string) => void;
   onSendKot: (payload: {
     orderId?: string;
@@ -116,6 +145,7 @@ interface PosTerminalViewProps {
     orderNote?: string;
     items: OrderItem[];
     billDiscount?: DiscountRule;
+    deliveryFeeAmount?: number;
     deliveryInfo?: DeliveryInfo;
   }) => void;
   onSettleOrder: (payload: {
@@ -137,13 +167,27 @@ interface PosTerminalViewProps {
     loyaltyDiscountAmount: number;
     tipAmount: number;
     finalGrandTotal: number;
+    roundOffAmount?: number;
   }) => { order: Order; tickets: KdsTicket[] };
   onVoidOrder: (orderId: string, reason: string) => void;
+  onReprintKot?: (orderId: string) => KdsTicket[];
   onSavePrinters?: (next: PrinterSettings) => void;
+  onSaveDeliveryRiders?: (riders: string[]) => void;
   onQuickCreateBarcodeProduct?: (barcode: string) => void;
   pendingReorderItems?: OrderItem[] | null;
   onClearPendingReorder?: () => void;
 }
+
+const COOKING_CHIPS = [
+  'No Onion',
+  'Less Spicy',
+  'Extra Spicy',
+  'Extra Crispy',
+  'Well Done',
+  'No Garlic',
+  'No Mayo',
+  'Extra Cheese',
+] as const;
 
 export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
   shop,
@@ -152,18 +196,27 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
   menuItems,
   tables,
   orders,
+  shifts = [],
   kdsTickets,
   customers,
   printers,
+  printStation,
+  canRelayPrints,
+  onEnqueueRemotePrint,
+  onQuickOpenShift,
   nextTokenNumber,
   activeTableOrderId,
   onClearActiveTableOrder,
+  preselectedFloorTable,
+  onClearPreselectedFloorTable,
   onToggleFavoriteItem,
   onSendKot,
   onHoldOrder,
   onSettleOrder,
   onVoidOrder,
+  onReprintKot,
   onSavePrinters,
+  onSaveDeliveryRiders,
   onQuickCreateBarcodeProduct,
   pendingReorderItems,
   onClearPendingReorder,
@@ -173,6 +226,8 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
   const [selectedCategoryId, setSelectedCategoryId] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [compactGrid, setCompactGrid] = useState(false);
+  const [mobilePane, setMobilePane] = useState<'catalog' | 'ticket'>('catalog');
+  const [showMobileDeliveryExtra, setShowMobileDeliveryExtra] = useState(false);
 
   const [orderType, setOrderType] = useState<OrderType>('takeaway');
   const [selectedTableId, setSelectedTableId] = useState<string>('');
@@ -182,9 +237,16 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
 
   const [applyServiceCharge, setApplyServiceCharge] = useState(true);
   const [applyDeliveryFee, setApplyDeliveryFee] = useState(true);
+  const [customDeliveryFeeInput, setCustomDeliveryFeeInput] = useState<string>(() =>
+    String(shop.deliveryFee ?? 0)
+  );
+  const [packagingFeeInput, setPackagingFeeInput] = useState<string>(() =>
+    String(shop.defaultPackagingFee ?? 0)
+  );
 
   const [loadedOrderId, setLoadedOrderId] = useState<string | undefined>(undefined);
   const [cartItems, setCartItems] = useState<OrderItem[]>([]);
+  const [selectedLineId, setSelectedLineId] = useState<string | null>(null);
   const [billDiscount, setBillDiscount] = useState<DiscountRule | undefined>(undefined);
   const [showDiscountDrawer, setShowDiscountDrawer] = useState(false);
   const [discountInputType, setDiscountInputType] = useState<'percent' | 'fixed'>('percent');
@@ -198,12 +260,25 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
   const [lineDiscVal, setLineDiscVal] = useState('');
   const [lineDiscError, setLineDiscError] = useState('');
 
-  const [deliveryInfo, setDeliveryInfo] = useState<DeliveryInfo>({
-    customerName: '',
-    phone: '',
-    address: '',
-    riderName: 'Kamran Rider',
+  const [deliveryInfo, setDeliveryInfo] = useState<DeliveryInfo>(() => {
+    const firstName = shop.deliveryRiders?.[0] || shop.deliveryRiderDirectory?.[0]?.name || 'Kamran Rider';
+    const firstPhone = (shop.deliveryRiderDirectory || []).find(
+      (r) => r.name.toLowerCase() === firstName.toLowerCase()
+    )?.phone;
+    return {
+      customerName: '',
+      phone: '',
+      address: '',
+      riderName: firstName,
+      riderPhone: firstPhone || '',
+      zone: '',
+      dispatchStatus: 'pending',
+      deliveryPriority: 'asap',
+      estimatedMinutes: 35,
+      packagingFee: shop.defaultPackagingFee ?? 0,
+    };
   });
+  const [customRiderMode, setCustomRiderMode] = useState(false);
 
   const [customizingItem, setCustomizingItem] = useState<MenuItem | null>(null);
   const [showScannerModal, setShowScannerModal] = useState(false);
@@ -246,24 +321,43 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
   const canCreateProduct = hasPermission(currentUser.role, 'inventory_edit');
 
   const heldOrders = useMemo(() => orders.filter((o) => o.status === 'held'), [orders]);
-  const favoritesCount = useMemo(() => menuItems.filter((m) => m.isFavorite).length, [menuItems]);
-  const latestSettledOrder = useMemo(
-    () => orders.find((o) => o.status === 'settled'),
+  const openOnlineOrders = useMemo(
+    () =>
+      orders.filter(
+        (o) =>
+          o.status === 'open' &&
+          (o.sourceChannel === 'website' || o.sourceChannel === 'whatsapp' || !o.tableId)
+      ),
     [orders]
   );
-  const todayStats = useMemo(() => {
-    const todayKey = toLocalDateKey(new Date());
-    let count = 0;
-    let revenue = 0;
-    for (const o of orders) {
-      if (o.status !== 'settled') continue;
-      if (toLocalDateKey(new Date(o.settledAt || o.createdAt)) === todayKey) {
-        count += 1;
-        revenue += o.grandTotal;
-      }
-    }
-    return { count, revenue };
-  }, [orders]);
+  const [showTodayBillsModal, setShowTodayBillsModal] = useState(false);
+  const [todayBillsChannelFilter, setTodayBillsChannelFilter] = useState<'all' | OrderType>('all');
+  const [showQuickOpenShiftModal, setShowQuickOpenShiftModal] = useState(false);
+  const [quickShiftFloat, setQuickShiftFloat] = useState('15000');
+  const [quickShiftLabel, setQuickShiftLabel] = useState('Full Day');
+  const [quickShiftNote, setQuickShiftNote] = useState('');
+  const [showMiscItemModal, setShowMiscItemModal] = useState(false);
+  const [miscItemName, setMiscItemName] = useState('');
+  const [miscItemPrice, setMiscItemPrice] = useState('');
+  const [miscItemQty, setMiscItemQty] = useState('1');
+
+  const favoritesCount = useMemo(() => menuItems.filter((m) => m.isFavorite).length, [menuItems]);
+  const todaySummary = useMemo(
+    () => computeActiveShiftTodaySummary(orders, shifts, shop),
+    [orders, shifts, shop]
+  );
+  const latestSettledOrder = useMemo(
+    () => todaySummary.todayOrders[0],
+    [todaySummary.todayOrders]
+  );
+  const todayStats = useMemo(
+    () => ({
+      count: todaySummary.billCount,
+      revenue: todaySummary.totalRevenue,
+      isShiftOpen: todaySummary.isShiftOpen,
+    }),
+    [todaySummary]
+  );
 
   const cartQtyByItemId = useMemo(() => {
     const map = new Map<string, number>();
@@ -272,6 +366,8 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
     }
     return map;
   }, [cartItems]);
+
+  const cartLineCount = cartItems.length;
 
   // Load table order if jumped from Tables view
   useEffect(() => {
@@ -285,10 +381,45 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
       setOrderNote(found.orderNote || '');
       setCartItems(found.items);
       setBillDiscount(found.billDiscount);
-      if (found.deliveryInfo) setDeliveryInfo(found.deliveryInfo);
+      if (found.deliveryInfo) {
+        setDeliveryInfo({
+          ...found.deliveryInfo,
+          dispatchStatus: found.deliveryInfo.dispatchStatus || 'pending',
+        });
+        setPackagingFeeInput(String(found.deliveryInfo.packagingFee ?? shop.defaultPackagingFee ?? 0));
+      }
+      if (found.deliveryFeeAmount !== undefined) {
+        const pkg = found.deliveryInfo?.packagingFee ?? 0;
+        const baseFee = Math.max(0, roundMoney(found.deliveryFeeAmount - pkg));
+        setCustomDeliveryFeeInput(String(baseFee));
+        setApplyDeliveryFee(baseFee > 0);
+      }
     }
     onClearActiveTableOrder();
-  }, [activeTableOrderId, orders, onClearActiveTableOrder]);
+  }, [activeTableOrderId, orders, onClearActiveTableOrder, shop.defaultPackagingFee]);
+
+  useEffect(() => {
+    if (!loadedOrderId && cartItems.length === 0) {
+      setCustomDeliveryFeeInput(String(shop.deliveryFee ?? 0));
+      setPackagingFeeInput(String(shop.defaultPackagingFee ?? 0));
+    }
+  }, [shop.shop_id, shop.deliveryFee, shop.defaultPackagingFee, loadedOrderId, cartItems.length]);
+
+  useEffect(() => {
+    if (!preselectedFloorTable) return;
+    const tableObj = tables.find((t) => t.id === preselectedFloorTable.tableId);
+    if (loadedOrderId) {
+      setLoadedOrderId(undefined);
+      setCartItems([]);
+      setBillDiscount(undefined);
+      setOrderNote('');
+      setAttachedCustomer(null);
+    }
+    setOrderType('dine_in');
+    setSelectedTableId(preselectedFloorTable.tableId);
+    setGuestCount(preselectedFloorTable.guests || tableObj?.seats || 2);
+    onClearPreselectedFloorTable?.();
+  }, [preselectedFloorTable, tables, loadedOrderId, onClearPreselectedFloorTable]);
 
   useEffect(() => {
     if (isMartMode && orderType === 'dine_in') {
@@ -309,6 +440,19 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
     showToast(`Loaded ${pendingReorderItems.length} item(s) into active ticket.`);
     onClearPendingReorder?.();
   }, [pendingReorderItems]);
+
+  // Keep selected cart line synced to newest line added or remaining lines
+  const prevCartLengthRef = useRef(0);
+  useEffect(() => {
+    if (cartItems.length > prevCartLengthRef.current && cartItems.length > 0) {
+      setSelectedLineId(cartItems[cartItems.length - 1].lineId);
+    } else if (cartItems.length === 0) {
+      setSelectedLineId(null);
+    } else if (selectedLineId && !cartItems.some((l) => l.lineId === selectedLineId)) {
+      setSelectedLineId(cartItems[cartItems.length - 1].lineId);
+    }
+    prevCartLengthRef.current = cartItems.length;
+  }, [cartItems, selectedLineId]);
 
   // Keyboard shortcut: `/` focuses search + USB/Bluetooth rapid barcode wedge listener
   const wedgeBufferRef = useRef<{ value: string; lastTime: number }>({ value: '', lastTime: 0 });
@@ -431,10 +575,57 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
     });
   }, [menuItems, selectedCategoryId, searchQuery]);
 
+  const availableRiders = useMemo(() => {
+    const set = new Set<string>();
+    for (const r of shop.deliveryRiders || []) {
+      const clean = r.trim();
+      if (clean) set.add(clean);
+    }
+    for (const prof of shop.deliveryRiderDirectory || []) {
+      const clean = prof.name.trim();
+      if (clean) set.add(clean);
+    }
+    for (const o of orders) {
+      const clean = o.deliveryInfo?.riderName?.trim();
+      if (clean) set.add(clean);
+    }
+    if (set.size === 0) set.add('Kamran Rider');
+    return Array.from(set);
+  }, [shop.deliveryRiders, shop.deliveryRiderDirectory, orders]);
+
+  const parsedCustomDeliveryFee = useMemo(() => {
+    const n = Number(customDeliveryFeeInput);
+    if (!Number.isFinite(n) || n < 0) return 0;
+    return Math.round(n * 100) / 100;
+  }, [customDeliveryFeeInput]);
+
+  const parsedPackagingFee = useMemo(() => {
+    const n = Number(packagingFeeInput);
+    if (!Number.isFinite(n) || n < 0) return 0;
+    return Math.round(n * 100) / 100;
+  }, [packagingFeeInput]);
+
+  const shouldRelayToCounter = Boolean(
+    printStation?.role === 'mobile_client' &&
+      printStation.autoRoutePrintsToCounter !== false &&
+      onEnqueueRemotePrint &&
+      canRelayPrints
+  );
+
   const effectiveServicePct =
     orderType === 'dine_in' && applyServiceCharge ? shop.serviceChargePercent || 0 : 0;
   const effectiveDeliveryFee =
-    orderType === 'delivery' && applyDeliveryFee ? shop.deliveryFee || 0 : 0;
+    orderType === 'delivery'
+      ? roundMoney((applyDeliveryFee ? parsedCustomDeliveryFee : 0) + parsedPackagingFee)
+      : 0;
+
+  const buildOrderDeliveryInfo = (): DeliveryInfo | undefined => {
+    if (orderType !== 'delivery') return undefined;
+    return {
+      ...deliveryInfo,
+      packagingFee: parsedPackagingFee > 0 ? parsedPackagingFee : undefined,
+    };
+  };
 
   const totals = useMemo(
     () =>
@@ -651,15 +842,65 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
     setEditingLine(null);
   };
 
+  const toggleCookingChip = (chip: string) => {
+    const targetLine = selectedLineId ? cartItems.find((l) => l.lineId === selectedLineId) : undefined;
+    if (!targetLine) {
+      playPosBeep('error');
+      showToast('Tap a cart line to apply cooking instructions.');
+      return;
+    }
+    playPosBeep('tap');
+    setCartItems((prev) =>
+      prev.map((line) => {
+        if (line.lineId !== targetLine.lineId) return line;
+        const parts = (line.kitchenNote || '')
+          .split(',')
+          .map((p) => p.trim())
+          .filter(Boolean);
+        const existsIdx = parts.findIndex((p) => p.toLowerCase() === chip.toLowerCase());
+        if (existsIdx >= 0) {
+          parts.splice(existsIdx, 1);
+        } else {
+          parts.push(chip);
+        }
+        return {
+          ...line,
+          kitchenNote: parts.length > 0 ? parts.join(', ') : undefined,
+        };
+      })
+    );
+  };
+
   const resetCart = () => {
     setLoadedOrderId(undefined);
     setCartItems([]);
+    setMobilePane('catalog');
     setBillDiscount(undefined);
     setSelectedTableId('');
     setOrderNote('');
     setShowOrderNote(false);
     setAttachedCustomer(null);
     setShowCustomerPicker(false);
+    setApplyDeliveryFee(true);
+    setCustomDeliveryFeeInput(String(shop.deliveryFee ?? 0));
+    setPackagingFeeInput(String(shop.defaultPackagingFee ?? 0));
+    setCustomRiderMode(false);
+    const firstRider = availableRiders[0] || 'Kamran Rider';
+    const firstPhone = (shop.deliveryRiderDirectory || []).find(
+      (r) => r.name.toLowerCase() === firstRider.toLowerCase()
+    )?.phone;
+    setDeliveryInfo({
+      customerName: '',
+      phone: '',
+      address: '',
+      riderName: firstRider,
+      riderPhone: firstPhone || '',
+      zone: '',
+      dispatchStatus: 'pending',
+      deliveryPriority: 'asap',
+      estimatedMinutes: 35,
+      packagingFee: shop.defaultPackagingFee ?? 0,
+    });
   };
 
   const handleApplyBillDiscount = () => {
@@ -702,24 +943,75 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
       billDiscount,
       serviceChargePercent: effectiveServicePct,
       deliveryFeeAmount: effectiveDeliveryFee,
-      deliveryInfo: orderType === 'delivery' ? deliveryInfo : undefined,
+      deliveryInfo: buildOrderDeliveryInfo(),
     });
     playPosBeep('kot');
     setLoadedOrderId(order.id);
     showToast(`KOT sent to Kitchen (${createdTickets.length} station ticket(s)) · ${order.orderNumber}`);
 
-    if (printers.kotPrinter.autoPrintOnAction && createdTickets.length > 0) {
-      const kotDevice = resolveEffectiveKotPrinter(printers);
+    if (createdTickets.length > 0) {
       const combinedKot = createdTickets.map((t) => formatKitchenKotText(t, shop)).join('\n\n');
-      void dispatchThermalPrintJob(kotDevice, 'kitchen_kot', combinedKot).then((res) => {
-        if (!res.ok) {
-          playPosBeep('error');
-          showToast(`KOT print error: ${res.message}`);
-        } else {
-          showToast(`KOT printed to ${kotDevice.label}: ${res.message}`);
-        }
-      });
+      if (shouldRelayToCounter && onEnqueueRemotePrint) {
+        void onEnqueueRemotePrint({
+          jobType: 'kitchen_kot',
+          targetPrinter: 'kot',
+          order,
+          textPayload: combinedKot,
+        }).then((res) => {
+          showToast(res.message);
+        });
+      } else if (printers.kotPrinter.autoPrintOnAction) {
+        const kotDevice = resolveEffectiveKotPrinter(printers);
+        void dispatchThermalPrintJob(kotDevice, 'kitchen_kot', combinedKot).then((res) => {
+          if (!res.ok) {
+            playPosBeep('error');
+            showToast(`KOT print error: ${res.message}`);
+          } else {
+            showToast(`KOT printed to ${kotDevice.label}: ${res.message}`);
+          }
+        });
+      }
     }
+  };
+
+  const handleReprintKotClick = () => {
+    if (!loadedOrderId) {
+      playPosBeep('error');
+      showToast('Send KOT to kitchen first before reprinting.');
+      return;
+    }
+    const orderTickets = onReprintKot
+      ? onReprintKot(loadedOrderId)
+      : kdsTickets.filter((t) => t.orderId === loadedOrderId);
+    if (orderTickets.length === 0) {
+      playPosBeep('error');
+      showToast('No kitchen KOT slips found for this order yet. Click Send KOT first.');
+      return;
+    }
+    playPosBeep('kot');
+    const combinedKot = orderTickets.map((t) => formatKitchenKotText(t, shop)).join('\n\n');
+    if (shouldRelayToCounter && onEnqueueRemotePrint) {
+      const ordObj = orders.find((o) => o.id === loadedOrderId);
+      void onEnqueueRemotePrint({
+        jobType: 'kitchen_kot',
+        targetPrinter: 'kot',
+        order: ordObj,
+        textPayload: combinedKot,
+      }).then((res) => {
+        if (!res.ok) playPosBeep('error');
+        showToast(res.message);
+      });
+      return;
+    }
+    const kotDevice = resolveEffectiveKotPrinter(printers);
+    void dispatchThermalPrintJob(kotDevice, 'kitchen_kot', combinedKot).then((res) => {
+      if (!res.ok) {
+        playPosBeep('error');
+        showToast(`KOT reprint failed: ${res.message}`);
+      } else {
+        showToast(`KOT reprinted (${orderTickets.length} slip(s)) to ${kotDevice.label}: ${res.message}`);
+      }
+    });
   };
 
   const handleHoldClick = () => {
@@ -733,7 +1025,8 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
       orderNote: orderNote.trim() || undefined,
       items: cartItems,
       billDiscount,
-      deliveryInfo: orderType === 'delivery' ? deliveryInfo : undefined,
+      deliveryFeeAmount: effectiveDeliveryFee,
+      deliveryInfo: buildOrderDeliveryInfo(),
     });
     resetCart();
     showToast('Order placed on Hold.');
@@ -762,7 +1055,7 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
       billDiscount,
       serviceChargePercent: effectiveServicePct,
       deliveryFeeAmount: effectiveDeliveryFee,
-      deliveryInfo: orderType === 'delivery' ? deliveryInfo : undefined,
+      deliveryInfo: buildOrderDeliveryInfo(),
       payments: [{ id: `pay-${Date.now()}`, method: 'cash', amount: totals.grandTotal }],
       changeDue: 0,
       customerName:
@@ -788,8 +1081,18 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
         : resolvedTextSize === 'compact' || printers.customerPrinter.useFontB
         ? 48
         : 42;
-    if (printers.customerPrinter.autoPrintOnAction) {
-      const receiptTxt = formatCustomerReceiptText(settled.order, shop, currentUser.name, resolvedCols);
+    const receiptTxt = formatCustomerReceiptText(settled.order, shop, currentUser.name, resolvedCols);
+    if (shouldRelayToCounter && onEnqueueRemotePrint) {
+      void onEnqueueRemotePrint({
+        jobType: 'customer_receipt',
+        targetPrinter: 'customer',
+        order: settled.order,
+        textPayload: receiptTxt,
+      }).then((res) => {
+        if (!res.ok) playPosBeep('error');
+        showToast(res.message);
+      });
+    } else if (printers.customerPrinter.autoPrintOnAction) {
       void dispatchThermalPrintJob(
         printers.customerPrinter,
         'customer_receipt',
@@ -910,8 +1213,77 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
     setOrderNote(held.orderNote || '');
     setCartItems(held.items);
     setBillDiscount(held.billDiscount);
-    if (held.deliveryInfo) setDeliveryInfo(held.deliveryInfo);
+    if (held.deliveryInfo) {
+      setDeliveryInfo({
+        ...held.deliveryInfo,
+        dispatchStatus: held.deliveryInfo.dispatchStatus || 'pending',
+      });
+    }
+    if (held.deliveryFeeAmount !== undefined) {
+      setCustomDeliveryFeeInput(String(held.deliveryFeeAmount));
+      setApplyDeliveryFee(held.deliveryFeeAmount > 0);
+    }
     setShowHeldDrawer(false);
+    setMobilePane('ticket');
+  };
+
+  const handlePrintDeliveryDispatchSlip = () => {
+    if (cartItems.length === 0) {
+      playPosBeep('error');
+      showToast('Add items to cart before printing Rider Dispatch Slip.');
+      return;
+    }
+    const existing = loadedOrderId ? orders.find((o) => o.id === loadedOrderId) : undefined;
+    const slipOrder: Order = {
+      id: existing?.id || `dispatch-${Date.now()}`,
+      shop_id: shop.shop_id,
+      orderNumber: existing?.orderNumber || `ORD-${nextTokenNumber}`,
+      tokenNumber: existing?.tokenNumber || nextTokenNumber,
+      orderType: 'delivery',
+      status: existing?.status || 'open',
+      items: cartItems,
+      billDiscount,
+      subtotal: totals.subtotal,
+      discountTotal: totals.discountTotal,
+      deliveryFeeAmount: effectiveDeliveryFee,
+      taxTotal: totals.taxTotal,
+      grandTotal: totals.grandTotal,
+      payments: existing?.payments || [],
+      paidTotal: existing?.paidTotal || 0,
+      changeDue: existing?.changeDue || 0,
+      loyaltyPointsEarned: 0,
+      loyaltyPointsRedeemed: 0,
+      loyaltyDiscountAmount: 0,
+      orderNote: orderNote.trim() || undefined,
+      deliveryInfo: buildOrderDeliveryInfo(),
+      customerName: deliveryInfo.customerName || attachedCustomer?.name,
+      customerPhone: deliveryInfo.phone || attachedCustomer?.phone,
+      createdByUserId: currentUser.id,
+      createdByName: currentUser.name,
+      createdAt: existing?.createdAt || new Date().toISOString(),
+    };
+    const resolvedCols = printers.customerPrinter.paperWidth === '58mm' ? 32 : 42;
+    const slipText = formatDeliveryDispatchSlipText(slipOrder, shop, resolvedCols);
+    if (shouldRelayToCounter && onEnqueueRemotePrint) {
+      void onEnqueueRemotePrint({
+        jobType: 'delivery_slip',
+        targetPrinter: 'customer',
+        order: slipOrder,
+        textPayload: slipText,
+      }).then((res) => {
+        if (!res.ok) playPosBeep('error');
+        showToast(res.message);
+      });
+      return;
+    }
+    void dispatchThermalPrintJob(printers.customerPrinter, 'delivery_slip', slipText).then((res) => {
+      if (!res.ok) playPosBeep('error');
+      showToast(
+        res.ok
+          ? `Printed Rider Dispatch Slip (${deliveryInfo.riderName || 'Rider'}) to ${printers.customerPrinter.label}`
+          : `Dispatch print failed: ${res.message}`
+      );
+    });
   };
 
   const handleSelectTable = (tableId: string) => {
@@ -932,9 +1304,49 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
   };
 
   return (
-    <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden p-3 gap-3">
+    <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden p-2 sm:p-3 gap-2.5 sm:gap-3">
+      {/* Mobile / Portrait Tablet Pane Switcher */}
+      <div className="lg:hidden grid grid-cols-2 gap-1.5 p-1 glass-bubble-panel rounded-2xl shrink-0">
+        <button
+          type="button"
+          onClick={() => {
+            playPosBeep('tap');
+            setMobilePane('catalog');
+          }}
+          className={`h-10 rounded-xl text-xs font-extrabold flex items-center justify-center gap-1.5 transition-all ${
+            mobilePane === 'catalog'
+              ? 'btn-3d-primary'
+              : 'text-slate-700 dark:text-slate-200 hover:bg-white/60 dark:hover:bg-slate-800/60'
+          }`}
+        >
+          <LayoutGrid className="h-3.5 w-3.5" />
+          <span>Menu ({filteredMenu.length})</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            playPosBeep('tap');
+            setMobilePane('ticket');
+          }}
+          className={`h-10 rounded-xl text-xs font-extrabold flex items-center justify-center gap-1.5 transition-all tabular-nums ${
+            mobilePane === 'ticket'
+              ? 'btn-3d-primary'
+              : 'text-slate-700 dark:text-slate-200 hover:bg-white/60 dark:hover:bg-slate-800/60'
+          }`}
+        >
+          <ReceiptText className="h-3.5 w-3.5" />
+          <span>
+            Ticket ({cartLineCount}) · {formatMoney(totals.grandTotal, shop.currency)}
+          </span>
+        </button>
+      </div>
+
       {/* Left/Center Catalog Workspace */}
-      <div className="flex-1 min-w-0 min-h-0 flex flex-col gap-3 overflow-hidden">
+      <div
+        className={`flex-1 min-w-0 min-h-0 flex-col gap-2.5 sm:gap-3 overflow-hidden ${
+          mobilePane === 'catalog' ? 'flex' : 'hidden lg:flex'
+        }`}
+      >
         {/* Frosted Order Type, Barcode Scan & Search Toolbar */}
         <div className="glass-bubble-panel rounded-[20px] px-3 py-2 flex flex-wrap xl:flex-nowrap items-center gap-2 shrink-0">
           <div className="flex items-center gap-1 p-1 bubble-dock rounded-full shrink-0">
@@ -1046,6 +1458,22 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
             >
               <ScanBarcode className="h-4 w-4" />
               <span>Scan</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                playPosBeep('tap');
+                setMiscItemName('');
+                setMiscItemPrice('');
+                setMiscItemQty('1');
+                setShowMiscItemModal(true);
+              }}
+              title="Add custom / miscellaneous charge or open-price item to cart"
+              className="h-9 px-3 rounded-full btn-3d-surface text-xs font-bold flex items-center gap-1 whitespace-nowrap"
+            >
+              <Plus className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+              <span className="hidden xl:inline">Custom Item</span>
             </button>
 
             <button
@@ -1191,44 +1619,332 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
 
         {/* Delivery Info Bar when Delivery is selected */}
         {orderType === 'delivery' && (
-          <div className="glass-bubble-panel rounded-[22px] p-3 grid grid-cols-2 sm:grid-cols-4 gap-2.5 shrink-0">
-            <input
-              type="text"
-              aria-label="Delivery Customer Name"
-              placeholder="Customer Name"
-              value={deliveryInfo.customerName}
-              onChange={(e) => setDeliveryInfo((d) => ({ ...d, customerName: e.target.value }))}
-              className="h-10 rounded-2xl border border-slate-200 dark:border-slate-700 bg-white/90 dark:bg-slate-900 px-3.5 text-xs"
-            />
-            <input
-              type="tel"
-              aria-label="Delivery Phone"
-              placeholder="Phone Number"
-              value={deliveryInfo.phone}
-              onChange={(e) => setDeliveryInfo((d) => ({ ...d, phone: e.target.value }))}
-              className="h-10 rounded-2xl border border-slate-200 dark:border-slate-700 bg-white/90 dark:bg-slate-900 px-3.5 text-xs"
-            />
-            <input
-              type="text"
-              aria-label="Delivery Address"
-              placeholder="Street / Sector Address"
-              value={deliveryInfo.address}
-              onChange={(e) => setDeliveryInfo((d) => ({ ...d, address: e.target.value }))}
-              className="h-10 rounded-2xl border border-slate-200 dark:border-slate-700 bg-white/90 dark:bg-slate-900 px-3.5 text-xs"
-            />
-            <input
-              type="text"
-              aria-label="Assigned Rider"
-              placeholder="Assigned Rider"
-              value={deliveryInfo.riderName}
-              onChange={(e) => setDeliveryInfo((d) => ({ ...d, riderName: e.target.value }))}
-              className="h-10 rounded-2xl border border-slate-200 dark:border-slate-700 bg-white/90 dark:bg-slate-900 px-3.5 text-xs"
-            />
+          <div className="glass-bubble-panel rounded-[22px] p-3 space-y-2.5 shrink-0">
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-2">
+              <input
+                type="text"
+                aria-label="Delivery Customer Name"
+                placeholder="Customer Name *"
+                value={deliveryInfo.customerName}
+                onChange={(e) => setDeliveryInfo((d) => ({ ...d, customerName: e.target.value }))}
+                className="h-9 rounded-2xl border border-slate-200 dark:border-slate-700 bg-white/95 dark:bg-slate-900 px-3 text-xs text-slate-900 dark:text-white"
+              />
+              <input
+                type="tel"
+                aria-label="Delivery Phone"
+                placeholder="Phone Number *"
+                value={deliveryInfo.phone}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  const digits = val.replace(/\D/g, '');
+                  const matched =
+                    digits.length >= 7
+                      ? customers.find((c) => c.phone.replace(/\D/g, '').endsWith(digits.slice(-8)))
+                      : undefined;
+                  setDeliveryInfo((d) => ({
+                    ...d,
+                    phone: val,
+                    customerName: !d.customerName.trim() && matched ? matched.name : d.customerName,
+                  }));
+                  if (matched && !attachedCustomer) {
+                    setAttachedCustomer(matched);
+                  }
+                }}
+                className="h-9 rounded-2xl border border-slate-200 dark:border-slate-700 bg-white/95 dark:bg-slate-900 px-3 font-mono text-xs text-slate-900 dark:text-white"
+              />
+              <input
+                type="text"
+                aria-label="Delivery Address"
+                placeholder="Street / House / Sector Address"
+                value={deliveryInfo.address}
+                onChange={(e) => setDeliveryInfo((d) => ({ ...d, address: e.target.value }))}
+                className="h-9 rounded-2xl border border-slate-200 dark:border-slate-700 bg-white/95 dark:bg-slate-900 px-3 text-xs text-slate-900 dark:text-white"
+              />
+              {(shop.deliveryZones || []).length > 0 ? (
+                <select
+                  aria-label="Select Delivery Zone Preset"
+                  value={
+                    (shop.deliveryZones || []).some((z) => z.name === deliveryInfo.zone)
+                      ? deliveryInfo.zone || ''
+                      : ''
+                  }
+                  onChange={(e) => {
+                    const zoneName = e.target.value;
+                    const foundZone = (shop.deliveryZones || []).find((z) => z.name === zoneName);
+                    if (foundZone) {
+                      playPosBeep('tap');
+                      setDeliveryInfo((d) => ({
+                        ...d,
+                        zone: foundZone.name,
+                        estimatedMinutes: foundZone.etaMinutes || d.estimatedMinutes,
+                      }));
+                      setCustomDeliveryFeeInput(String(foundZone.fee));
+                      setApplyDeliveryFee(foundZone.fee > 0);
+                    } else {
+                      setDeliveryInfo((d) => ({ ...d, zone: '' }));
+                    }
+                  }}
+                  className="h-9 rounded-2xl border border-slate-200 dark:border-slate-700 bg-white/95 dark:bg-slate-900 px-3 text-xs font-semibold text-slate-900 dark:text-white"
+                >
+                  <option value="">Select Zone Preset...</option>
+                  {(shop.deliveryZones || []).map((z) => (
+                    <option key={z.id} value={z.name}>
+                      {z.name} ({formatMoney(z.fee, shop.currency)}
+                      {z.etaMinutes ? ` · ${z.etaMinutes}m` : ''})
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  type="text"
+                  aria-label="Delivery Area or Zone"
+                  placeholder="Area / Zone (e.g. Gulberg)"
+                  value={deliveryInfo.zone || ''}
+                  onChange={(e) => setDeliveryInfo((d) => ({ ...d, zone: e.target.value }))}
+                  className="h-9 rounded-2xl border border-slate-200 dark:border-slate-700 bg-white/95 dark:bg-slate-900 px-3 text-xs text-slate-900 dark:text-white"
+                />
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                playPosBeep('tap');
+                setShowMobileDeliveryExtra((v) => !v);
+              }}
+              className="sm:hidden w-full h-9 px-3 rounded-xl btn-3d-surface text-[11px] font-bold flex items-center justify-between gap-2"
+            >
+              <span className="truncate">
+                Rider: {deliveryInfo.riderName || 'Unassigned'} · Fee:{' '}
+                {formatMoney(effectiveDeliveryFee, shop.currency)}
+              </span>
+              <ChevronDown
+                className={`h-3.5 w-3.5 shrink-0 transition-transform ${
+                  showMobileDeliveryExtra ? 'rotate-180' : ''
+                }`}
+              />
+            </button>
+
+            <div className={showMobileDeliveryExtra ? 'space-y-2.5' : 'hidden sm:block space-y-2.5'}>
+            {/* Extra Delivery Details Row: Landmark, Priority, ETA, Packaging Fee, Drop Note */}
+            <div className="grid grid-cols-2 lg:grid-cols-12 gap-2">
+              <input
+                type="text"
+                aria-label="Delivery Landmark"
+                placeholder="Landmark (e.g. Near Park Gate)"
+                value={deliveryInfo.landmark || ''}
+                onChange={(e) => setDeliveryInfo((d) => ({ ...d, landmark: e.target.value }))}
+                className="lg:col-span-3 h-8 rounded-2xl border border-slate-200 dark:border-slate-700 bg-white/95 dark:bg-slate-900 px-3 text-[11px] text-slate-900 dark:text-white"
+              />
+              <select
+                aria-label="Delivery Priority"
+                value={deliveryInfo.deliveryPriority || 'asap'}
+                onChange={(e) =>
+                  setDeliveryInfo((d) => ({
+                    ...d,
+                    deliveryPriority: e.target.value as 'asap' | 'scheduled',
+                  }))
+                }
+                className="lg:col-span-2 h-8 rounded-2xl border border-slate-200 dark:border-slate-700 bg-white/95 dark:bg-slate-900 px-2.5 text-[11px] font-semibold text-slate-900 dark:text-white"
+              >
+                <option value="asap">Priority: ASAP</option>
+                <option value="scheduled">Scheduled Time</option>
+              </select>
+              {deliveryInfo.deliveryPriority === 'scheduled' ? (
+                <input
+                  type="time"
+                  aria-label="Scheduled Delivery Time"
+                  value={deliveryInfo.scheduledTime || ''}
+                  onChange={(e) => setDeliveryInfo((d) => ({ ...d, scheduledTime: e.target.value }))}
+                  className="lg:col-span-2 h-8 rounded-2xl border border-slate-200 dark:border-slate-700 bg-white/95 dark:bg-slate-900 px-2.5 font-mono text-[11px] text-slate-900 dark:text-white"
+                />
+              ) : (
+                <div className="lg:col-span-2 flex items-center gap-1 rounded-2xl border border-slate-200 dark:border-slate-700 bg-white/95 dark:bg-slate-900 px-2.5 h-8">
+                  <Clock className="h-3 w-3 text-slate-400 shrink-0" />
+                  <input
+                    type="number"
+                    min="5"
+                    aria-label="Estimated Delivery Minutes"
+                    value={deliveryInfo.estimatedMinutes ?? 35}
+                    onChange={(e) =>
+                      setDeliveryInfo((d) => ({
+                        ...d,
+                        estimatedMinutes: Math.max(5, Number(e.target.value) || 35),
+                      }))
+                    }
+                    className="w-full bg-transparent font-mono text-[11px] text-slate-900 dark:text-white focus:outline-none"
+                  />
+                  <span className="text-[10px] text-slate-400 shrink-0">min</span>
+                </div>
+              )}
+              <div className="lg:col-span-2 flex items-center gap-1 rounded-2xl border border-slate-200 dark:border-slate-700 bg-white/95 dark:bg-slate-900 px-2.5 h-8">
+                <span className="text-[10px] font-semibold text-slate-500 shrink-0">Pkg:</span>
+                <input
+                  type="number"
+                  min="0"
+                  aria-label="Delivery Packaging Fee"
+                  value={packagingFeeInput}
+                  onChange={(e) => setPackagingFeeInput(e.target.value)}
+                  className="w-full bg-transparent font-mono text-[11px] font-bold text-slate-900 dark:text-white text-right focus:outline-none tabular-nums"
+                />
+              </div>
+              <input
+                type="text"
+                aria-label="Delivery Drop Instructions"
+                placeholder="Drop note (call at gate, extra ketchup...)"
+                value={deliveryInfo.deliveryInstructions || ''}
+                onChange={(e) =>
+                  setDeliveryInfo((d) => ({ ...d, deliveryInstructions: e.target.value }))
+                }
+                className="col-span-2 lg:col-span-3 h-8 rounded-2xl border border-slate-200 dark:border-slate-700 bg-white/95 dark:bg-slate-900 px-3 text-[11px] text-slate-900 dark:text-white"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-200/70 dark:border-slate-800">
+              {/* Delivery Boy Selector + Inline Add */}
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Bike className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
+                {!customRiderMode ? (
+                  <select
+                    aria-label="Select Delivery Boy"
+                    value={
+                      availableRiders.includes(deliveryInfo.riderName)
+                        ? deliveryInfo.riderName
+                        : '__custom__'
+                    }
+                    onChange={(e) => {
+                      if (e.target.value === '__custom__') {
+                        setCustomRiderMode(true);
+                        setDeliveryInfo((d) => ({ ...d, riderName: '', riderPhone: '' }));
+                      } else {
+                        const chosen = e.target.value;
+                        const match = (shop.deliveryRiderDirectory || []).find(
+                          (r) => r.name.toLowerCase() === chosen.toLowerCase()
+                        );
+                        setDeliveryInfo((d) => ({
+                          ...d,
+                          riderName: chosen,
+                          riderPhone: match?.phone || d.riderPhone || '',
+                        }));
+                      }
+                    }}
+                    className="h-8 rounded-full border border-slate-300/80 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 text-xs font-semibold text-slate-900 dark:text-white"
+                  >
+                    {availableRiders.map((r) => (
+                      <option key={r} value={r}>
+                        Rider: {r}
+                      </option>
+                    ))}
+                    <option value="__custom__">+ Type New Rider...</option>
+                  </select>
+                ) : (
+                  <div className="flex items-center gap-1">
+                    <input
+                      type="text"
+                      aria-label="Assigned Rider Name"
+                      placeholder="Rider name..."
+                      value={deliveryInfo.riderName}
+                      onChange={(e) => setDeliveryInfo((d) => ({ ...d, riderName: e.target.value }))}
+                      className="h-8 w-36 rounded-full border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 text-xs text-slate-900 dark:text-white"
+                    />
+                    {onSaveDeliveryRiders && deliveryInfo.riderName.trim() && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const clean = deliveryInfo.riderName.trim();
+                          const existing = shop.deliveryRiders || [];
+                          if (!existing.some((r) => r.toLowerCase() === clean.toLowerCase())) {
+                            onSaveDeliveryRiders([...existing, clean]);
+                          }
+                          setCustomRiderMode(false);
+                          playPosBeep('add');
+                          showToast(`Saved "${clean}" to delivery riders.`);
+                        }}
+                        className="h-8 px-2.5 rounded-full btn-3d-emerald text-[11px] font-bold"
+                      >
+                        Save
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setCustomRiderMode(false)}
+                      className="h-8 px-2 rounded-full btn-3d-surface text-[11px] font-bold"
+                    >
+                      List
+                    </button>
+                  </div>
+                )}
+
+                <select
+                  aria-label="Dispatch Status"
+                  value={deliveryInfo.dispatchStatus || 'pending'}
+                  onChange={(e) =>
+                    setDeliveryInfo((d) => ({
+                      ...d,
+                      dispatchStatus: e.target.value as DeliveryDispatchStatus,
+                    }))
+                  }
+                  className="h-8 rounded-full border border-slate-300/80 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 text-[11px] font-semibold text-slate-800 dark:text-slate-200"
+                >
+                  <option value="pending">Status: Pending</option>
+                  <option value="out_for_delivery">Status: Out for Delivery</option>
+                  <option value="delivered">Status: Delivered</option>
+                </select>
+              </div>
+
+              {/* Delivery Charge Controls + Rider Slip Print */}
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] font-bold text-slate-600 dark:text-slate-300">
+                  Deliv Fee ({shop.currency}):
+                </span>
+                <input
+                  type="number"
+                  min="0"
+                  aria-label="Delivery Charges Amount"
+                  value={customDeliveryFeeInput}
+                  onChange={(e) => {
+                    setCustomDeliveryFeeInput(e.target.value);
+                    const n = Number(e.target.value) || 0;
+                    setApplyDeliveryFee(n > 0);
+                  }}
+                  className="h-8 w-20 rounded-full border border-slate-300/80 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 font-mono text-xs font-bold text-slate-900 dark:text-white text-right tabular-nums"
+                />
+                {[0, 100, 150, 200, 300].map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => {
+                      playPosBeep('tap');
+                      setCustomDeliveryFeeInput(String(preset));
+                      setApplyDeliveryFee(preset > 0);
+                    }}
+                    className={`h-7 px-2 rounded-full text-[11px] font-mono font-bold ${
+                      (applyDeliveryFee ? parsedCustomDeliveryFee : 0) === preset
+                        ? 'btn-3d-primary'
+                        : 'btn-3d-surface'
+                    }`}
+                  >
+                    {preset === 0 ? 'Free' : preset}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  disabled={cartItems.length === 0}
+                  onClick={handlePrintDeliveryDispatchSlip}
+                  title="Print Rider Dispatch Slip on thermal printer"
+                  className="h-8 px-3 rounded-full btn-3d-surface text-[11px] font-bold flex items-center gap-1"
+                >
+                  <Printer className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+                  <span>{shouldRelayToCounter ? 'Rider Slip (Counter)' : 'Rider Slip'}</span>
+                </button>
+              </div>
+            </div>
+            </div>
           </div>
         )}
 
         {/* iPhone 3D Category Bubble Tabs */}
-        <div className="flex items-center gap-2 overflow-x-auto pb-1.5 pt-0.5 px-0.5 shrink-0">
+        <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1.5 pt-0.5 px-0.5 shrink-0">
           <button
             type="button"
             onClick={() => {
@@ -1286,10 +2002,10 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
             </div>
           ) : (
             <div
-              className={`grid gap-3.5 pb-3 pt-0.5 px-0.5 ${
+              className={`grid gap-2.5 sm:gap-3.5 pb-3 pt-0.5 px-0.5 ${
                 compactGrid
-                  ? 'grid-cols-2 sm:grid-cols-3 xl:grid-cols-5'
-                  : 'grid-cols-2 sm:grid-cols-3 xl:grid-cols-4'
+                  ? 'grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5'
+                  : 'grid-cols-2 sm:grid-cols-3 md:grid-cols-3 xl:grid-cols-4'
               }`}
             >
               {filteredMenu.map((item) => {
@@ -1409,12 +2125,66 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
             </div>
           )}
         </div>
+
+        {/* Mobile / Tablet Sticky Checkout Dock inside Catalog View */}
+        {cartItems.length > 0 && (
+          <div className="lg:hidden glass-bubble-panel rounded-[20px] px-3 py-2 flex items-center justify-between gap-2 shrink-0">
+            <div className="min-w-0">
+              <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 truncate">
+                {cartLineCount} item line{cartLineCount === 1 ? '' : 's'}
+              </div>
+              <div className="font-mono text-base font-extrabold text-slate-900 dark:text-white tabular-nums">
+                {formatMoney(totals.grandTotal, shop.currency)}
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {canSettle && (
+                <button
+                  type="button"
+                  onClick={handleFastCashSettle}
+                  className="h-11 px-3.5 rounded-full btn-3d-emerald text-xs font-extrabold flex items-center gap-1.5 whitespace-nowrap"
+                >
+                  <Banknote className="h-4 w-4" />
+                  <span>Fast Cash</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  playPosBeep('tap');
+                  setMobilePane('ticket');
+                }}
+                className="h-11 px-4 rounded-full btn-3d-primary text-xs font-extrabold flex items-center gap-1.5 whitespace-nowrap"
+              >
+                <ReceiptText className="h-4 w-4" />
+                <span>Ticket &amp; Pay</span>
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Right Frosted iOS Cart & Checkout Bubble Panel */}
-      <aside className="w-full lg:w-[410px] xl:w-[435px] glass-bubble-panel rounded-[26px] flex flex-col min-h-0 shrink-0 overflow-hidden">
+      <aside
+        className={`w-full lg:w-[410px] xl:w-[435px] glass-bubble-panel rounded-[22px] sm:rounded-[26px] flex-col min-h-0 shrink-0 overflow-hidden ${
+          mobilePane === 'ticket' ? 'flex flex-1' : 'hidden lg:flex'
+        }`}
+      >
         {/* Cart Header */}
-        <div className="px-4 py-3 border-b border-slate-200/70 dark:border-slate-800 flex items-center justify-between gap-2 shrink-0">
+        <div className="px-3 sm:px-4 py-2.5 sm:py-3 border-b border-slate-200/70 dark:border-slate-800 flex items-center justify-between gap-2 shrink-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <button
+              type="button"
+              onClick={() => {
+                playPosBeep('tap');
+                setMobilePane('catalog');
+              }}
+              aria-label="Back to Menu"
+              className="lg:hidden h-9 px-2.5 rounded-full btn-3d-surface text-xs font-bold flex items-center gap-1 shrink-0"
+            >
+              <ChevronLeft className="h-4 w-4" />
+              <span>Menu</span>
+            </button>
           <div className="min-w-0">
             <div className="text-sm font-extrabold text-slate-900 dark:text-white tracking-tight truncate">
               {loadedOrderId
@@ -1428,6 +2198,7 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
                 ? `${isMartMode ? 'Counter' : 'Takeaway'} · #${String(nextTokenNumber).padStart(3, '0')}`
                 : `Delivery · ${deliveryInfo.customerName || 'Guest'}`}
             </div>
+          </div>
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
@@ -1489,7 +2260,11 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
               className="h-8 px-2.5 rounded-full btn-3d-surface text-xs font-bold flex items-center gap-1 whitespace-nowrap shrink-0"
             >
               <Clock className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
-              <span>Held ({heldOrders.length})</span>
+              <span>
+                {openOnlineOrders.length > 0
+                  ? `Open / Held (${openOnlineOrders.length + heldOrders.length})`
+                  : `Held (${heldOrders.length})`}
+              </span>
             </button>
 
             {latestSettledOrder && (
@@ -1543,26 +2318,69 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
           </div>
         </div>
 
-        {/* Live Today Sales Counter & 1-Tap Pre-Bill / Repeat Bar */}
+        {/* Live Shift-Scoped Today Bill Counter & 1-Tap Pre-Bill / Repeat Bar */}
         <div className="px-4 py-1.5 bg-blue-50/55 dark:bg-slate-900/90 border-b border-slate-200/70 dark:border-slate-800 flex items-center justify-between gap-2 shrink-0 text-[11px]">
-          <div className="flex items-center gap-1.5 min-w-0 font-mono text-slate-600 dark:text-slate-300 truncate">
-            <span className="font-bold text-blue-700 dark:text-blue-400">Today:</span>
+          <button
+            type="button"
+            onClick={() => {
+              playPosBeep('tap');
+              setShowTodayBillsModal(true);
+            }}
+            title="Inspect Today's Shift Bills (resets to 0 when shift ends)"
+            className="flex items-center gap-1.5 min-w-0 font-mono text-slate-600 dark:text-slate-300 truncate hover:text-blue-700 dark:hover:text-blue-300 text-left"
+          >
+            <span className="font-bold text-blue-700 dark:text-blue-400">Today Bill:</span>
             <span className="font-extrabold text-slate-900 dark:text-white tabular-nums">
               {todayStats.count} {todayStats.count === 1 ? 'bill' : 'bills'}
             </span>
             <span aria-hidden="true">·</span>
-            <span className="font-extrabold text-emerald-700 dark:text-emerald-400 tabular-nums">
+            <span
+              className={`font-extrabold tabular-nums ${
+                todayStats.isShiftOpen
+                  ? 'text-emerald-700 dark:text-emerald-400'
+                  : 'text-slate-400 dark:text-slate-500'
+              }`}
+            >
               {formatMoney(todayStats.revenue, shop.currency)}
             </span>
-          </div>
+            {!todayStats.isShiftOpen && (
+              <span className="text-[10px] font-sans font-bold text-amber-700 dark:text-amber-400">
+                (Shift Closed)
+              </span>
+            )}
+          </button>
 
           <div className="flex items-center gap-1.5 shrink-0">
+            {!todayStats.isShiftOpen && onQuickOpenShift && (
+              <button
+                type="button"
+                onClick={() => {
+                  playPosBeep('tap');
+                  setShowQuickOpenShiftModal(true);
+                }}
+                className="h-7 px-2.5 rounded-full btn-3d-emerald text-[11px] font-bold flex items-center gap-1 whitespace-nowrap shrink-0"
+              >
+                <Plus className="h-3 w-3" />
+                <span>Open Shift</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                playPosBeep('tap');
+                setShowTodayBillsModal(true);
+              }}
+              className="h-7 px-2.5 rounded-full btn-3d-surface text-[11px] font-bold flex items-center gap-1 whitespace-nowrap shrink-0"
+            >
+              <ReceiptText className="h-3 w-3 text-blue-600 dark:text-blue-400" />
+              <span>Bills ({todayStats.count})</span>
+            </button>
             {cartItems.length > 0 ? (
               <button
                 type="button"
                 onClick={handleOpenPreBill}
                 title="Preview or print unpaid Proforma Pre-Bill check"
-                className="h-7 px-2.5 rounded-full btn-3d-surface text-[11px] font-bold flex items-center gap-1"
+                className="h-7 px-2.5 rounded-full btn-3d-surface text-[11px] font-bold flex items-center gap-1 whitespace-nowrap shrink-0"
               >
                 <ReceiptText className="h-3 w-3 text-blue-600 dark:text-blue-400" />
                 <span>Pre-Bill</span>
@@ -1573,7 +2391,7 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
                   type="button"
                   onClick={handleRepeatLastOrder}
                   title={`Load items from ${latestSettledOrder.orderNumber}`}
-                  className="h-7 px-2.5 rounded-full btn-3d-surface text-[11px] font-bold flex items-center gap-1"
+                  className="h-7 px-2.5 rounded-full btn-3d-surface text-[11px] font-bold flex items-center gap-1 whitespace-nowrap shrink-0"
                 >
                   <RotateCcw className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
                   <span>Repeat Last</span>
@@ -1934,11 +2752,13 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
           </div>
         )}
 
-        {/* Held Orders Drawer */}
+        {/* Open Online & Held Orders Drawer */}
         {showHeldDrawer && (
-          <div className="p-3 bg-amber-50/75 dark:bg-amber-950/35 border-b border-amber-200/80 dark:border-amber-900 space-y-2 max-h-52 overflow-y-auto pos-scroll shrink-0">
+          <div className="p-3 bg-amber-50/75 dark:bg-amber-950/35 border-b border-amber-200/80 dark:border-amber-900 space-y-2 max-h-64 overflow-y-auto pos-scroll shrink-0">
             <div className="flex items-center justify-between text-xs font-bold text-amber-900 dark:text-amber-300">
-              <span>Held Orders ({heldOrders.length})</span>
+              <span>
+                Open &amp; Held Orders ({openOnlineOrders.length + heldOrders.length})
+              </span>
               <button
                 type="button"
                 onClick={() => setShowHeldDrawer(false)}
@@ -1947,8 +2767,48 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
                 Close
               </button>
             </div>
-            {heldOrders.length === 0 ? (
-              <p className="text-xs text-amber-800 dark:text-amber-300">No held orders in queue.</p>
+            {openOnlineOrders.length > 0 && (
+              <div className="space-y-1.5">
+                <div className="text-[10px] font-extrabold uppercase tracking-wider text-blue-700 dark:text-blue-300">
+                  Auto-Landed Website &amp; WhatsApp / Open Orders ({openOnlineOrders.length})
+                </div>
+                {openOnlineOrders.map((ord) => (
+                  <button
+                    key={ord.id}
+                    type="button"
+                    onClick={() => handleRecallHeld(ord)}
+                    className="w-full p-2.5 rounded-2xl bg-white dark:bg-slate-900 border border-blue-200 dark:border-blue-800 hover:border-blue-500 flex items-center justify-between gap-2 text-left"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 text-xs font-bold text-slate-900 dark:text-white truncate">
+                        <span>{ord.orderNumber}</span>
+                        {ord.sourceChannel === 'whatsapp' && (
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300 text-[10px] font-extrabold uppercase">
+                            WhatsApp
+                          </span>
+                        )}
+                        {ord.sourceChannel === 'website' && (
+                          <span className="px-1.5 py-0.5 rounded bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-300 text-[10px] font-extrabold uppercase">
+                            Website
+                          </span>
+                        )}
+                        <span className="text-slate-500 font-normal truncate">
+                          {ord.customerName || ord.orderType.replace('_', ' ')}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                        {ord.items.length} item(s) · {formatMoney(ord.grandTotal, shop.currency)}
+                      </div>
+                    </div>
+                    <span className="font-mono text-xs font-bold text-blue-600 dark:text-blue-400 shrink-0">
+                      Load / Bill
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+            {heldOrders.length === 0 && openOnlineOrders.length === 0 ? (
+              <p className="text-xs text-amber-800 dark:text-amber-300">No open or held orders in queue.</p>
             ) : (
               heldOrders.map((h) => (
                 <button
@@ -1981,6 +2841,48 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
           </div>
         )}
 
+        {/* Quick Cooking Instruction Chips (apply to selected cart line) */}
+        {cartItems.length > 0 && !isMartMode && (
+          <div className="px-3 py-2 bg-slate-50/85 dark:bg-slate-900/75 border-b border-slate-200/70 dark:border-slate-800 space-y-1.5 shrink-0">
+            <div className="flex items-center justify-between gap-2 text-[11px]">
+              <span className="font-bold text-slate-700 dark:text-slate-200 flex items-center gap-1">
+                <ChefHat className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
+                <span>Cooking Instructions</span>
+              </span>
+              <span className="text-slate-500 dark:text-slate-400 truncate max-w-[180px]">
+                {(() => {
+                  const sel = selectedLineId ? cartItems.find((l) => l.lineId === selectedLineId) : undefined;
+                  return sel ? `→ ${sel.name}` : 'Tap a cart line to select';
+                })()}
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-1">
+              {COOKING_CHIPS.map((chip) => {
+                const sel = selectedLineId ? cartItems.find((l) => l.lineId === selectedLineId) : undefined;
+                const active = Boolean(
+                  sel?.kitchenNote &&
+                    sel.kitchenNote
+                      .split(',')
+                      .some((p) => p.trim().toLowerCase() === chip.toLowerCase())
+                );
+                return (
+                  <button
+                    key={chip}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => toggleCookingChip(chip)}
+                    className={`h-7 px-2.5 rounded-full text-[11px] font-bold transition-all ${
+                      active ? 'btn-3d-primary' : 'btn-3d-surface'
+                    }`}
+                  >
+                    {chip}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
         {/* Scrollable Cart Lines */}
         <div className="flex-1 min-h-0 overflow-y-auto pos-scroll p-3 space-y-2.5">
           {cartItems.length === 0 ? (
@@ -2010,10 +2912,16 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
           ) : (
             cartItems.map((line) => {
               const lineTotals = computeItemLineTotals(line);
+              const isSelected = selectedLineId === line.lineId;
               return (
                 <div
                   key={line.lineId}
-                  className="animate-cart-enter rounded-[20px] border border-slate-200/85 dark:border-slate-800 p-3 bg-white/85 dark:bg-slate-900/75 flex flex-col gap-2 shadow-xs"
+                  onClick={() => setSelectedLineId(line.lineId)}
+                  className={`animate-cart-enter cursor-pointer rounded-[20px] border p-3 bg-white/85 dark:bg-slate-900/75 flex flex-col gap-2 shadow-xs transition-all ${
+                    isSelected
+                      ? 'border-blue-500 dark:border-blue-400 ring-2 ring-blue-500/35'
+                      : 'border-slate-200/85 dark:border-slate-800'
+                  }`}
                 >
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
@@ -2227,7 +3135,7 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
                 </span>
               </div>
             )}
-            {orderType === 'delivery' && (shop.deliveryFee || 0) > 0 && (
+            {orderType === 'delivery' && (
               <div className="flex justify-between items-center text-slate-600 dark:text-slate-400">
                 <label className="flex items-center gap-1.5 cursor-pointer">
                   <input
@@ -2236,9 +3144,11 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
                     onChange={(e) => setApplyDeliveryFee(e.target.checked)}
                     className="h-3.5 w-3.5 rounded"
                   />
-                  <span>Delivery Fee</span>
+                  <span>
+                    Delivery Fee{deliveryInfo.riderName ? ` (${deliveryInfo.riderName})` : ''}
+                  </span>
                 </label>
-                <span className="font-mono font-semibold">
+                <span className="font-mono font-semibold tabular-nums">
                   {formatMoney(totals.deliveryFeeAmount, shop.currency)}
                 </span>
               </div>
@@ -2262,7 +3172,7 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
             </div>
           </div>
 
-          <div className={`grid ${isMartMode ? 'grid-cols-2' : 'grid-cols-3'} gap-2.5`}>
+          <div className="grid grid-cols-2 gap-2">
             <button
               type="button"
               onClick={() => {
@@ -2270,7 +3180,7 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
                 setShowDiscountDrawer((v) => !v);
               }}
               disabled={cartItems.length === 0}
-              className="h-11 rounded-full btn-3d-surface text-xs font-bold flex items-center justify-center gap-1"
+              className="h-11 rounded-full btn-3d-surface text-xs font-bold flex items-center justify-center gap-1.5"
             >
               <Percent className="h-3.5 w-3.5" />
               <span>Discount</span>
@@ -2279,21 +3189,33 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
               type="button"
               onClick={handleHoldClick}
               disabled={cartItems.length === 0}
-              className="h-11 rounded-full btn-3d-amber text-xs font-bold flex items-center justify-center gap-1"
+              className="h-11 rounded-full btn-3d-amber text-xs font-bold flex items-center justify-center gap-1.5"
             >
               <PauseCircle className="h-3.5 w-3.5" />
               <span>Hold</span>
             </button>
             {!isMartMode && (
-              <button
-                type="button"
-                onClick={handleSendKotClick}
-                disabled={cartItems.length === 0}
-                className="h-11 rounded-full btn-3d-dark text-xs font-bold flex items-center justify-center gap-1"
-              >
-                <ChefHat className="h-3.5 w-3.5" />
-                <span>Send KOT</span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={handleSendKotClick}
+                  disabled={cartItems.length === 0}
+                  className="h-11 rounded-full btn-3d-dark text-xs font-bold flex items-center justify-center gap-1.5"
+                >
+                  <ChefHat className="h-3.5 w-3.5" />
+                  <span>Send KOT</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleReprintKotClick}
+                  disabled={cartItems.length === 0 || !loadedOrderId}
+                  title="Print or reprint Kitchen KOT slip(s) for the current active ticket"
+                  className="h-11 rounded-full btn-3d-surface text-xs font-bold flex items-center justify-center gap-1.5"
+                >
+                  <Printer className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+                  <span>Reprint KOT</span>
+                </button>
+              </>
             )}
           </div>
 
@@ -2327,8 +3249,8 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
 
       {/* Item-Level Edit & Discount Modal */}
       {editingLine && (
-        <div className="fixed inset-0 z-50 bg-slate-900/55 backdrop-blur-md flex items-center justify-center p-4">
-          <div className="glass-bubble-panel rounded-[28px] w-full max-w-md p-6 shadow-2xl space-y-4">
+        <div className="fixed inset-0 z-50 bg-slate-900/55 backdrop-blur-md flex items-center justify-center p-3 sm:p-4">
+          <div className="glass-bubble-panel rounded-[28px] w-full max-w-md max-h-[92dvh] overflow-y-auto pos-scroll p-5 sm:p-6 shadow-2xl space-y-4">
             <div className="flex items-center justify-between border-b border-slate-200/70 dark:border-slate-800 pb-3">
               <div>
                 <h3 className="text-sm font-extrabold text-slate-900 dark:text-white">{editingLine.name}</h3>
@@ -2499,7 +3421,7 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
               billDiscount,
               serviceChargePercent: effectiveServicePct,
               deliveryFeeAmount: effectiveDeliveryFee,
-              deliveryInfo: orderType === 'delivery' ? deliveryInfo : undefined,
+              deliveryInfo: buildOrderDeliveryInfo(),
               ...payload,
             });
             setShowSettleModal(false);
@@ -2519,8 +3441,18 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
                 : resolvedTextSize === 'compact' || printers.customerPrinter.useFontB
                 ? 48
                 : 42;
-            if (printers.customerPrinter.autoPrintOnAction) {
-              const receiptTxt = formatCustomerReceiptText(settled.order, shop, currentUser.name, resolvedCols);
+            const receiptTxt = formatCustomerReceiptText(settled.order, shop, currentUser.name, resolvedCols);
+            if (shouldRelayToCounter && onEnqueueRemotePrint) {
+              void onEnqueueRemotePrint({
+                jobType: 'customer_receipt',
+                targetPrinter: 'customer',
+                order: settled.order,
+                textPayload: receiptTxt,
+              }).then((res) => {
+                if (!res.ok) playPosBeep('error');
+                showToast(res.message);
+              });
+            } else if (printers.customerPrinter.autoPrintOnAction) {
               void dispatchThermalPrintJob(
                 printers.customerPrinter,
                 'customer_receipt',
@@ -2564,6 +3496,9 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
           shop={shop}
           printers={printers}
           cashierName={currentUser.name}
+          printStation={printStation}
+          canRelayPrints={canRelayPrints}
+          onSendRemotePrint={onEnqueueRemotePrint}
           onClose={() => setReceiptModalData(null)}
         />
       )}
@@ -2588,7 +3523,7 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
 
       {/* Loose Weight / Exact Decimal Quantity Pad Modal */}
       {weightPrompt && (
-        <div className="fixed inset-0 z-50 bg-slate-900/55 backdrop-blur-md flex items-center justify-center p-4">
+        <div className="fixed inset-0 z-50 bg-slate-900/55 backdrop-blur-md flex items-center justify-center p-3 sm:p-4">
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -2604,7 +3539,7 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
               }
               setWeightPrompt(null);
             }}
-            className="glass-bubble-panel rounded-[28px] w-full max-w-sm p-5 shadow-2xl space-y-4"
+            className="glass-bubble-panel rounded-[28px] w-full max-w-sm max-h-[92dvh] overflow-y-auto pos-scroll p-5 shadow-2xl space-y-4"
           >
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
@@ -2685,9 +3620,9 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
 
       {/* Customer-Facing Counter Pole Display Mirror */}
       {showCustomerDisplay && (
-        <div className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-md flex items-center justify-center p-4">
-          <div className="w-full max-w-2xl rounded-[32px] bg-slate-950 text-white border border-slate-800 shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
-            <div className="px-6 py-5 border-b border-slate-800 flex items-center justify-between">
+        <div className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-md flex items-center justify-center p-3 sm:p-4">
+          <div className="w-full max-w-2xl rounded-[32px] bg-slate-950 text-white border border-slate-800 shadow-2xl overflow-hidden flex flex-col max-h-[92dvh]">
+            <div className="px-5 sm:px-6 py-4 sm:py-5 border-b border-slate-800 flex items-center justify-between">
               <div className="flex items-center gap-3.5">
                 {shop.logoDataUrl && (
                   <img
@@ -2776,8 +3711,8 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
 
       {/* Keyboard Shortcuts Reference Modal */}
       {showShortcutsModal && (
-        <div className="fixed inset-0 z-50 bg-slate-900/55 backdrop-blur-md flex items-center justify-center p-4">
-          <div className="glass-bubble-panel rounded-[28px] w-full max-w-md p-6 shadow-2xl space-y-4">
+        <div className="fixed inset-0 z-50 bg-slate-900/55 backdrop-blur-md flex items-center justify-center p-3 sm:p-4">
+          <div className="glass-bubble-panel rounded-[28px] w-full max-w-md max-h-[92dvh] overflow-y-auto pos-scroll p-5 sm:p-6 shadow-2xl space-y-4">
             <div className="flex items-center justify-between border-b border-slate-200/70 dark:border-slate-800 pb-3">
               <div className="flex items-center gap-2">
                 <Keyboard className="h-5 w-5 text-blue-600 dark:text-blue-400" />
@@ -2830,6 +3765,383 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
           }}
           onClose={() => setShowAddPrinterModal(false)}
         />
+      )}
+
+      {/* Today's Shift Bills Modal (Shows ONLY Active Shift Bills; 0 after Shift Close) */}
+      {showTodayBillsModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/55 backdrop-blur-md flex items-center justify-center p-3 sm:p-4">
+          <div className="glass-bubble-panel rounded-[28px] w-full max-w-2xl max-h-[92dvh] flex flex-col p-4 sm:p-5 shadow-2xl space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200/70 dark:border-slate-800 pb-3 shrink-0">
+              <div>
+                <h3 className="text-base font-extrabold text-slate-900 dark:text-white">
+                  Today&apos;s Active Shift Bills ({todaySummary.billCount})
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  {todaySummary.isShiftOpen
+                    ? `Business Day ${todaySummary.businessDateKey} · ${
+                        todaySummary.activeShift?.shiftLabel || 'Active Shift'
+                      } · Resets automatically to 0 when shift ends`
+                    : 'Shift Closed · Today Bill has been reset to 0'}
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                {todaySummary.isShiftOpen && todaySummary.billCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const cols = printers.customerPrinter.paperWidth === '58mm' ? 32 : 42;
+                      const txt = formatTodayBillsSummaryText(shop, todaySummary, cols);
+                      if (shouldRelayToCounter && onEnqueueRemotePrint) {
+                        void onEnqueueRemotePrint({
+                          jobType: 'delivery_slip',
+                          targetPrinter: 'customer',
+                          textPayload: txt,
+                        }).then((r) => showToast(r.message));
+                      } else {
+                        void dispatchThermalPrintJob(
+                          printers.customerPrinter,
+                          'customer_receipt',
+                          txt
+                        ).then((r) => showToast(r.message));
+                      }
+                    }}
+                    className="h-9 px-3 rounded-full btn-3d-primary text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                  >
+                    <Printer className="h-3.5 w-3.5" />
+                    <span>Print Today Summary</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setShowTodayBillsModal(false)}
+                  className="h-9 w-9 rounded-full btn-3d-surface flex items-center justify-center"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 shrink-0">
+              <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-900/70 px-3 py-2">
+                <div className="text-[11px] text-slate-500">Today Bills</div>
+                <div className="font-mono text-base font-extrabold text-slate-900 dark:text-white tabular-nums">
+                  {todaySummary.billCount}
+                </div>
+              </div>
+              <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-900/70 px-3 py-2">
+                <div className="text-[11px] text-slate-500">Today Revenue</div>
+                <div className="font-mono text-base font-extrabold text-blue-700 dark:text-blue-400 tabular-nums">
+                  {formatMoney(todaySummary.totalRevenue, shop.currency)}
+                </div>
+              </div>
+              <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-900/70 px-3 py-2">
+                <div className="text-[11px] text-slate-500">Cash Total</div>
+                <div className="font-mono text-base font-extrabold text-emerald-700 dark:text-emerald-400 tabular-nums">
+                  {formatMoney(todaySummary.cashTotal, shop.currency)}
+                </div>
+              </div>
+              <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-900/70 px-3 py-2">
+                <div className="text-[11px] text-slate-500">Digital / Delivery</div>
+                <div className="font-mono text-base font-extrabold text-slate-900 dark:text-white tabular-nums">
+                  {formatMoney(todaySummary.digitalTotal, shop.currency)}
+                </div>
+              </div>
+            </div>
+
+            {todaySummary.isShiftOpen && (
+              <div className="flex items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-900 w-fit shrink-0">
+                {(['all', 'dine_in', 'takeaway', 'delivery'] as const).map((ch) => (
+                  <button
+                    key={ch}
+                    type="button"
+                    onClick={() => setTodayBillsChannelFilter(ch)}
+                    className={`h-8 px-3 rounded-lg text-xs font-bold capitalize whitespace-nowrap shrink-0 ${
+                      todayBillsChannelFilter === ch
+                        ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs'
+                        : 'text-slate-600 dark:text-slate-400'
+                    }`}
+                  >
+                    {ch === 'all' ? 'All Bills' : ch.replace('_', ' ')}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <div className="flex-1 overflow-y-auto pos-scroll space-y-2 pr-1">
+              {!todaySummary.isShiftOpen ? (
+                <div className="py-10 text-center space-y-3">
+                  <p className="text-sm font-bold text-slate-700 dark:text-slate-200">
+                    Shift Ended · Today Bill is 0
+                  </p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 max-w-sm mx-auto">
+                    Previous shift bills remain archived in Orders &amp; Analytics. Open a new shift to begin a fresh Today Bill counter.
+                  </p>
+                  {onQuickOpenShift && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowTodayBillsModal(false);
+                        setShowQuickOpenShiftModal(true);
+                      }}
+                      className="h-10 px-5 rounded-full btn-3d-emerald text-xs font-bold"
+                    >
+                      Open New Shift Now
+                    </button>
+                  )}
+                </div>
+              ) : (
+                (() => {
+                  const list = todaySummary.todayOrders.filter((o) =>
+                    todayBillsChannelFilter === 'all' ? true : o.orderType === todayBillsChannelFilter
+                  );
+                  if (list.length === 0) {
+                    return (
+                      <div className="py-10 text-center text-xs text-slate-400">
+                        No settled bills yet in this shift.
+                      </div>
+                    );
+                  }
+                  return list.map((ord) => (
+                    <div
+                      key={ord.id}
+                      className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white/80 dark:bg-slate-900/70 p-3 flex flex-wrap items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-mono font-bold text-slate-900 dark:text-white">
+                          {ord.orderNumber} #{String(ord.tokenNumber).padStart(3, '0')} ·{' '}
+                          <span className="capitalize font-sans">{ord.orderType.replace('_', ' ')}</span>
+                          {ord.tableName ? ` (${ord.tableName})` : ''}
+                        </div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                          {new Date(ord.settledAt || ord.createdAt).toLocaleTimeString([], {
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })}{' '}
+                          · {ord.customerName || ord.deliveryInfo?.customerName || ord.createdByName}
+                          {ord.deliveryInfo?.riderName ? ` · Rider: ${ord.deliveryInfo.riderName}` : ''} ·{' '}
+                          {ord.payments.map((p) => p.method.toUpperCase()).join(' + ')}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span className="font-mono text-sm font-extrabold text-slate-900 dark:text-white tabular-nums">
+                          {formatMoney(ord.grandTotal, shop.currency)}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowTodayBillsModal(false);
+                            setReceiptModalData({
+                              order: ord,
+                              tickets: kdsTickets.filter((t) => t.orderId === ord.id),
+                            });
+                          }}
+                          className="h-8 px-3 rounded-full btn-3d-surface text-[11px] font-bold flex items-center gap-1 whitespace-nowrap shrink-0"
+                        >
+                          <Printer className="h-3 w-3 text-blue-600 dark:text-blue-400" />
+                          <span>Bill</span>
+                        </button>
+                      </div>
+                    </div>
+                  ));
+                })()
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Quick Open Shift Modal directly inside POS */}
+      {showQuickOpenShiftModal && onQuickOpenShift && (
+        <div className="fixed inset-0 z-50 bg-slate-900/55 backdrop-blur-md flex items-center justify-center p-4">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              playPosBeep('settle');
+              const flt = Math.max(0, Number(quickShiftFloat) || 0);
+              onQuickOpenShift(
+                flt,
+                { cash: flt, bank: 0, card: 0, online: 0 },
+                quickShiftNote.trim() || undefined,
+                { shiftLabel: quickShiftLabel, registerName: 'Counter 1' }
+              );
+              setShowQuickOpenShiftModal(false);
+              setQuickShiftNote('');
+              showToast(`Opened ${quickShiftLabel} with ${formatMoney(flt, shop.currency)} float.`);
+            }}
+            className="glass-bubble-panel rounded-[28px] w-full max-w-md max-h-[92dvh] overflow-y-auto pos-scroll p-5 shadow-2xl space-y-4"
+          >
+            <div className="flex items-center justify-between border-b border-slate-200/70 dark:border-slate-800 pb-3">
+              <div>
+                <h3 className="text-sm font-extrabold text-slate-900 dark:text-white">
+                  Quick Open Shift
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Starts a fresh Today Bill counter from 0
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowQuickOpenShiftModal(false)}
+                className="h-8 w-8 rounded-full btn-3d-surface flex items-center justify-center"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="flex flex-wrap gap-1.5">
+              {['Morning Shift', 'Evening Shift', 'Night Shift', 'Full Day'].map((lbl) => (
+                <button
+                  key={lbl}
+                  type="button"
+                  onClick={() => setQuickShiftLabel(lbl)}
+                  className={`h-8 px-3 rounded-lg text-xs font-bold whitespace-nowrap shrink-0 ${
+                    quickShiftLabel === lbl ? 'btn-3d-primary' : 'btn-3d-surface'
+                  }`}
+                >
+                  {lbl.replace(' Shift', '')}
+                </button>
+              ))}
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                Opening Cash Float ({shop.currency})
+              </label>
+              <input
+                type="number"
+                min="0"
+                required
+                value={quickShiftFloat}
+                onChange={(e) => setQuickShiftFloat(e.target.value)}
+                className="w-full h-11 rounded-2xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 font-mono text-base font-extrabold text-slate-900 dark:text-white tabular-nums"
+              />
+              <div className="flex flex-wrap gap-1.5 mt-2">
+                {[0, 5000, 10000, 15000, 20000].map((v) => (
+                  <button
+                    key={v}
+                    type="button"
+                    onClick={() => setQuickShiftFloat(String(v))}
+                    className={`h-7 px-2.5 rounded-lg font-mono text-[11px] font-bold ${
+                      Number(quickShiftFloat) === v ? 'btn-3d-primary' : 'btn-3d-surface'
+                    }`}
+                  >
+                    {v === 0 ? '0' : formatMoney(v, shop.currency)}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <input
+              type="text"
+              placeholder="Opening note (optional)"
+              value={quickShiftNote}
+              onChange={(e) => setQuickShiftNote(e.target.value)}
+              className="w-full h-10 rounded-2xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 text-xs text-slate-900 dark:text-white"
+            />
+
+            <button
+              type="submit"
+              className="h-11 w-full rounded-full btn-3d-emerald text-xs font-extrabold"
+            >
+              Open Shift &amp; Start Today Bill
+            </button>
+          </form>
+        </div>
+      )}
+
+      {/* Custom / Misc Item Open-Price Modal */}
+      {showMiscItemModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/55 backdrop-blur-md flex items-center justify-center p-4">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              const cleanName = miscItemName.trim();
+              const price = Math.max(0, Number(miscItemPrice) || 0);
+              const qty = Math.max(0.01, Number(miscItemQty) || 1);
+              if (!cleanName || price <= 0) return;
+              playPosBeep('add');
+              setCartItems((prev) => [
+                ...prev,
+                {
+                  lineId: `misc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                  menuItemId: `misc-${Date.now()}`,
+                  name: cleanName,
+                  categoryId: categories[0]?.id || 'cat-misc',
+                  kotStation: categories[0]?.kotStation || 'hot_kitchen',
+                  quantity: qty,
+                  unitPrice: price,
+                  modifiers: [],
+                },
+              ]);
+              setShowMiscItemModal(false);
+              showToast(`Added custom item: ${cleanName}`);
+            }}
+            className="glass-bubble-panel rounded-[28px] w-full max-w-sm max-h-[92dvh] overflow-y-auto pos-scroll p-5 shadow-2xl space-y-4"
+          >
+            <div className="flex items-center justify-between border-b border-slate-200/70 dark:border-slate-800 pb-3">
+              <h3 className="text-sm font-extrabold text-slate-900 dark:text-white">
+                Add Custom / Open-Price Item
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowMiscItemModal(false)}
+                className="h-8 w-8 rounded-full btn-3d-surface flex items-center justify-center"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div>
+              <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                Item / Charge Name *
+              </label>
+              <input
+                type="text"
+                required
+                autoFocus
+                placeholder="e.g. Custom Cake, Extra Sauce Box, Catering Charge"
+                value={miscItemName}
+                onChange={(e) => setMiscItemName(e.target.value)}
+                className="w-full h-10 rounded-2xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 text-xs text-slate-900 dark:text-white"
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-2.5">
+              <div>
+                <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                  Unit Price ({shop.currency}) *
+                </label>
+                <input
+                  type="number"
+                  min="1"
+                  step="any"
+                  required
+                  value={miscItemPrice}
+                  onChange={(e) => setMiscItemPrice(e.target.value)}
+                  className="w-full h-10 rounded-2xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 font-mono text-sm font-bold text-slate-900 dark:text-white tabular-nums"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                  Qty
+                </label>
+                <input
+                  type="number"
+                  min="0.01"
+                  step="any"
+                  required
+                  value={miscItemQty}
+                  onChange={(e) => setMiscItemQty(e.target.value)}
+                  className="w-full h-10 rounded-2xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 font-mono text-sm font-bold text-slate-900 dark:text-white tabular-nums"
+                />
+              </div>
+            </div>
+            <button
+              type="submit"
+              className="h-11 w-full rounded-full btn-3d-primary text-xs font-extrabold"
+            >
+              Add to Ticket
+            </button>
+          </form>
+        </div>
       )}
     </div>
   );

@@ -34,6 +34,7 @@ export interface CloudLicenseRecord {
 
 export interface IssuedLicenseAdminView extends CloudLicenseRecord {
   licenseKey: string;
+  assignedEmail?: string;
   createdAtMs?: number;
 }
 
@@ -135,6 +136,7 @@ export async function issueShopLicenseKey(params: {
   adminUser: User;
   assignedShopId: string;
   shopLabel?: string;
+  assignedEmail?: string;
   plan: ShopLicensePlan;
   expiresAt: string;
 }): Promise<{ licenseKey: string; keyHash: string; keyPreview: string }> {
@@ -151,6 +153,11 @@ export async function issueShopLicenseKey(params: {
     throw new Error('Expiry date must use YYYY-MM-DD format.');
   }
 
+  const cleanEmail = (params.assignedEmail || '').trim().toLowerCase().slice(0, 160);
+  if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    throw new Error('Enter a valid Gmail / email address for this shop.');
+  }
+
   const licenseKey = generateSecureLicenseKeyCode();
   const keyHash = await hashLicenseKey(licenseKey);
   const keyPreview = maskLicenseKey(licenseKey);
@@ -158,6 +165,22 @@ export async function issueShopLicenseKey(params: {
 
   const publicPath = `licenseKeys/${keyHash}`;
   try {
+    if (cleanEmail) {
+      const existingSnap = await getDocs(query(collection(firestoreDb, 'adminLicenses'), limit(150)));
+      const duplicate = existingSnap.docs.find((d) => {
+        const emailVal = String(d.data()?.assignedEmail || '')
+          .trim()
+          .toLowerCase();
+        return emailVal === cleanEmail;
+      });
+      if (duplicate) {
+        const dupName = duplicate.data()?.shopLabel || duplicate.data()?.assignedShopId || duplicate.id;
+        throw new Error(
+          `Email "${cleanEmail}" is already bound to "${dupName}". Every shop must use a different Gmail account.`
+        );
+      }
+    }
+
     const batch = writeBatch(firestoreDb);
 
     batch.set(doc(firestoreDb, 'licenseKeys', keyHash), {
@@ -182,6 +205,7 @@ export async function issueShopLicenseKey(params: {
       issuedByUid: params.adminUser.uid,
       assignedShopId: cleanAssigned || '*',
       ...(cleanLabel ? { shopLabel: cleanLabel } : {}),
+      ...(cleanEmail ? { assignedEmail: cleanEmail } : {}),
       plan: params.plan,
       expiresAt: params.expiresAt,
       createdAt: serverTimestamp(),
@@ -191,6 +215,9 @@ export async function issueShopLicenseKey(params: {
     await batch.commit();
     return { licenseKey, keyHash, keyPreview };
   } catch (error) {
+    if (error instanceof Error && error.message.includes('already bound to')) {
+      throw error;
+    }
     handleFirestoreError(error, OperationType.WRITE, publicPath);
   }
 }
@@ -242,6 +269,10 @@ export async function fetchAllIssuedLicenses(
         status: live?.status || 'active',
         expiresAt: live?.expiresAt || adminData.expiresAt,
         activatedAtMs: live?.activatedAtMs || 0,
+        assignedEmail:
+          typeof adminData.assignedEmail === 'string' && adminData.assignedEmail.trim()
+            ? adminData.assignedEmail.trim().toLowerCase()
+            : undefined,
         createdAtMs:
           adminData.createdAt && typeof adminData.createdAt.toMillis === 'function'
             ? adminData.createdAt.toMillis()
@@ -252,6 +283,51 @@ export async function fetchAllIssuedLicenses(
     return list.sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, 'adminLicenses');
+  }
+}
+
+export async function updateLicenseAssignedEmail(
+  adminUser: User,
+  keyHash: string,
+  rawEmail: string
+): Promise<string> {
+  if (!isMasterLicenseProvider(adminUser)) {
+    throw new Error('Only the master provider can assign per-shop backup emails.');
+  }
+  const cleanEmail = rawEmail.trim().toLowerCase().slice(0, 160);
+  if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    throw new Error('Enter a valid email address (example: shopname@gmail.com).');
+  }
+
+  const adminPath = `adminLicenses/${keyHash}`;
+  try {
+    if (cleanEmail) {
+      const snap = await getDocs(query(collection(firestoreDb, 'adminLicenses'), limit(150)));
+      const duplicate = snap.docs.find((d) => {
+        if (d.id === keyHash) return false;
+        const emailVal = String(d.data()?.assignedEmail || '')
+          .trim()
+          .toLowerCase();
+        return emailVal === cleanEmail;
+      });
+      if (duplicate) {
+        const dupName = duplicate.data()?.shopLabel || duplicate.data()?.assignedShopId || duplicate.id;
+        throw new Error(
+          `Email "${cleanEmail}" is already assigned to another shop (${dupName}). Each shop must have a different Gmail account.`
+        );
+      }
+    }
+
+    await updateDoc(doc(firestoreDb, 'adminLicenses', keyHash), {
+      assignedEmail: cleanEmail,
+      updatedAt: serverTimestamp(),
+    });
+    return cleanEmail;
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('already assigned')) {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.UPDATE, adminPath);
   }
 }
 
@@ -463,4 +539,169 @@ export async function verifyExistingShopLicenseInCloud(
   } catch {
     return null;
   }
+}
+
+function normalizeShopNameForCompare(value: string): string {
+  return value
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, ' ');
+}
+
+function buildDeterministicShopIdFromName(shopName: string, keyHash: string): string {
+  const slug = shopName
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 18);
+  const suffix = keyHash.slice(0, 4).toUpperCase();
+  const base = slug || 'SHOP';
+  return `SHOP-${base}-${suffix}`.slice(0, 64);
+}
+
+export interface ShopConnectResult {
+  shopId: string;
+  shopName: string;
+  license: ShopLicenseState;
+}
+
+export async function resolveAndActivateShopByNameAndKey(params: {
+  shopName: string;
+  rawKey: string;
+  localCandidates?: ShopConfig[];
+  user?: User | null;
+}): Promise<ShopConnectResult> {
+  const cleanShopName = params.shopName.trim().replace(/\s+/g, ' ');
+  if (cleanShopName.length < 2) {
+    throw new Error('Please enter your Shop Name (at least 2 characters).');
+  }
+
+  const cleanKey = normalizeLicenseKey(params.rawKey);
+  if (cleanKey.length < 12) {
+    throw new Error('Please enter a valid License Key (e.g. TRVX-XXXXX-XXXXX-XXXXX).');
+  }
+
+  const keyHash = await hashLicenseKey(cleanKey);
+  const normalizedEnteredName = normalizeShopNameForCompare(cleanShopName);
+
+  const matchedLocalShop = (params.localCandidates || []).find(
+    (s) =>
+      normalizeShopNameForCompare(s.name) === normalizedEnteredName ||
+      s.shop_id.toUpperCase() === cleanShopName.toUpperCase()
+  );
+
+  // Offline fast-path: allow re-entering a shop already activated on this terminal with the exact same key
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    if (matchedLocalShop && matchedLocalShop.license?.keyHash === keyHash) {
+      const check = isShopLicenseValid(matchedLocalShop);
+      if (!check.valid) {
+        throw new Error(check.reason || 'Shop license is no longer valid.');
+      }
+      return {
+        shopId: matchedLocalShop.shop_id,
+        shopName: matchedLocalShop.name,
+        license: matchedLocalShop.license,
+      };
+    }
+    throw new Error('Internet connection required on first activation to verify your License Key.');
+  }
+
+  const path = `licenseKeys/${keyHash}`;
+  const keyRef = doc(firestoreDb, 'licenseKeys', keyHash);
+
+  let snap;
+  try {
+    snap = await getDoc(keyRef);
+  } catch (error) {
+    // If Firestore is temporarily unreachable offline, check local terminal license cache
+    if (matchedLocalShop && matchedLocalShop.license?.keyHash === keyHash) {
+      const check = isShopLicenseValid(matchedLocalShop);
+      if (check.valid) {
+        return {
+          shopId: matchedLocalShop.shop_id,
+          shopName: matchedLocalShop.name,
+          license: matchedLocalShop.license,
+        };
+      }
+    }
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+
+  if (!snap.exists()) {
+    throw new Error('Shop Name and License Key do not match an active key.');
+  }
+
+  const data = snap.data() as CloudLicenseRecord;
+  if (data.status !== 'active') {
+    throw new Error(`This License Key is ${data.status} and cannot be accessed.`);
+  }
+
+  const today = new Date().toISOString().slice(0, 10);
+  if (data.expiresAt < today) {
+    throw new Error(`This License Key expired on ${data.expiresAt}. Request a renewal key.`);
+  }
+
+  // If the provider named the shop on this license, enforce exact (case-insensitive) match without leaking other names
+  const labeledName = (data.shopLabel || '').trim();
+  if (labeledName && normalizeShopNameForCompare(labeledName) !== normalizedEnteredName) {
+    throw new Error('Shop Name and License Key do not match. Check spelling with your provider.');
+  }
+
+  // Determine target isolated Shop ID
+  let targetShopId = '';
+  if (data.activatedShopId) {
+    targetShopId = data.activatedShopId;
+    if (matchedLocalShop && matchedLocalShop.shop_id !== targetShopId) {
+      throw new Error('Shop Name and License Key do not match this shop.');
+    }
+  } else if (data.assignedShopId && data.assignedShopId !== '*') {
+    targetShopId = data.assignedShopId;
+  } else if (matchedLocalShop) {
+    targetShopId = matchedLocalShop.shop_id;
+  } else {
+    targetShopId = buildDeterministicShopIdFromName(cleanShopName, keyHash);
+  }
+
+  if (!/^[A-Za-z0-9_-]{2,64}$/.test(targetShopId)) {
+    targetShopId = buildDeterministicShopIdFromName(cleanShopName, keyHash);
+  }
+
+  if (data.assignedShopId !== '*' && data.assignedShopId !== targetShopId) {
+    throw new Error('Shop Name and License Key do not match the assigned shop.');
+  }
+
+  if (!data.activatedShopId) {
+    const activatedByUid =
+      params.user && params.user.emailVerified
+        ? params.user.uid
+        : `terminal_${targetShopId}`;
+    try {
+      await updateDoc(keyRef, {
+        activatedShopId: targetShopId,
+        activatedByUid,
+        activatedAtMs: Date.now(),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, path);
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  const resolvedName = labeledName || matchedLocalShop?.name || cleanShopName;
+  return {
+    shopId: targetShopId,
+    shopName: resolvedName,
+    license: {
+      keyHash,
+      keyPreview: data.keyPreview,
+      shopId: targetShopId,
+      plan: data.plan,
+      status: 'active',
+      expiresAt: data.expiresAt,
+      activatedAt: nowIso,
+      lastCheckedAt: nowIso,
+    },
+  };
 }

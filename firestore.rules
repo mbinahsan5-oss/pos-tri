@@ -57,7 +57,7 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'shopId', 'ownerUid', 'ownerEmail', 'name', 'branch', 'city',
           'currency', 'taxRate', 'taxMode', 'businessType', 'websitePublished',
-          'websiteSlug', 'websiteCustomDomain',
+          'websiteSlug', 'websiteCustomDomain', 'openingTime', 'closingTime', 'kdsAutoServeMinutes',
           'totalRevenue', 'settledCount', 'avgTicket', 'totalExpenses', 'netProfit',
           'openShiftCount', 'activeStaffCount', 'lowStockCount',
           'paymentSummary', 'channelSummary', 'topItems', 'createdAt', 'updatedAt'
@@ -75,6 +75,9 @@ service cloud.firestore {
         && (!('websitePublished' in data) || data.websitePublished is bool)
         && (!('websiteSlug' in data) || (data.websiteSlug is string && data.websiteSlug.size() >= 2 && data.websiteSlug.size() <= 80 && data.websiteSlug.matches('^[a-z0-9_\\-]+$')))
         && (!('websiteCustomDomain' in data) || (data.websiteCustomDomain is string && data.websiteCustomDomain.size() <= 120))
+        && (!('openingTime' in data) || (data.openingTime is string && data.openingTime.size() <= 10))
+        && (!('closingTime' in data) || (data.closingTime is string && data.closingTime.size() <= 10))
+        && (!('kdsAutoServeMinutes' in data) || (data.kdsAutoServeMinutes is number && data.kdsAutoServeMinutes >= 0 && data.kdsAutoServeMinutes <= 240))
         && data.totalRevenue is number && data.totalRevenue >= 0
         && data.settledCount is number && data.settledCount >= 0
         && data.avgTicket is number && data.avgTicket >= 0
@@ -98,14 +101,16 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'orderId', 'shopId', 'ownerUid', 'orderNumber', 'orderType',
           'status', 'cashierName', 'subtotal', 'discountTotal', 'taxTotal',
-          'grandTotal', 'paidTotal', 'itemCount', 'paymentMethods', 'orderCreatedAt', 'createdAt', 'updatedAt'
+          'grandTotal', 'paidTotal', 'itemCount', 'paymentMethods',
+          'tokenNumber', 'deliveryFeeAmount', 'riderName', 'customerName', 'businessDateKey',
+          'orderCreatedAt', 'createdAt', 'updatedAt'
         ])
         && data.orderId is string && data.orderId == orderId && isValidId(data.orderId)
         && data.shopId is string && data.shopId == shopId && isValidId(data.shopId)
         && data.ownerUid is string && isValidId(data.ownerUid)
         && data.orderNumber is string && data.orderNumber.size() >= 1 && data.orderNumber.size() <= 64
         && data.orderType in ['dine_in', 'takeaway', 'delivery']
-        && data.status in ['open', 'settled', 'held', 'voided']
+        && data.status in ['open', 'settled', 'held', 'voided', 'refunded']
         && data.cashierName is string && data.cashierName.size() >= 1 && data.cashierName.size() <= 120
         && (!('subtotal' in data) || data.subtotal is number)
         && (!('discountTotal' in data) || data.discountTotal is number)
@@ -114,7 +119,43 @@ service cloud.firestore {
         && (!('paidTotal' in data) || data.paidTotal is number)
         && (!('itemCount' in data) || data.itemCount is number)
         && (!('paymentMethods' in data) || (data.paymentMethods is list && data.paymentMethods.size() <= 5 && (data.paymentMethods.size() == 0 || data.paymentMethods[0] is string)))
+        && (!('tokenNumber' in data) || (data.tokenNumber is number && data.tokenNumber >= 0))
+        && (!('deliveryFeeAmount' in data) || (data.deliveryFeeAmount is number && data.deliveryFeeAmount >= 0))
+        && (!('riderName' in data) || (data.riderName is string && data.riderName.size() <= 120))
+        && (!('customerName' in data) || (data.customerName is string && data.customerName.size() <= 120))
+        && (!('businessDateKey' in data) || (data.businessDateKey is string && data.businessDateKey.size() <= 16))
         && data.orderCreatedAt is string && data.orderCreatedAt.size() >= 8 && data.orderCreatedAt.size() <= 64
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPrintJob(data, shopId, jobId) {
+      return data.keys().hasAll([
+          'jobId', 'shopId', 'ownerUid', 'sourceDeviceId', 'sourceDeviceName',
+          'jobType', 'targetPrinter', 'status', 'textPayload', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'jobId', 'shopId', 'ownerUid', 'sourceDeviceId', 'sourceDeviceName',
+          'jobType', 'targetPrinter', 'status', 'orderNumber', 'tokenNumber',
+          'copies', 'orderSnapshotJson', 'textPayload', 'errorMessage',
+          'printedByDevice', 'printedAtIso', 'createdAt', 'updatedAt'
+        ])
+        && data.jobId is string && data.jobId == jobId && isValidId(data.jobId)
+        && data.shopId is string && data.shopId == shopId && isValidId(data.shopId)
+        && data.ownerUid is string && isValidId(data.ownerUid)
+        && data.sourceDeviceId is string && data.sourceDeviceId.size() >= 2 && data.sourceDeviceId.size() <= 128
+        && data.sourceDeviceName is string && data.sourceDeviceName.size() >= 1 && data.sourceDeviceName.size() <= 120
+        && data.jobType in ['customer_receipt', 'kitchen_kot', 'delivery_slip']
+        && data.targetPrinter in ['customer', 'kot']
+        && data.status in ['pending', 'printing', 'printed', 'failed']
+        && (!('orderNumber' in data) || (data.orderNumber is string && data.orderNumber.size() <= 64))
+        && (!('tokenNumber' in data) || (data.tokenNumber is number && data.tokenNumber >= 0))
+        && (!('copies' in data) || (data.copies is number && data.copies >= 1 && data.copies <= 5))
+        && (!('orderSnapshotJson' in data) || (data.orderSnapshotJson is string && data.orderSnapshotJson.size() <= 32768))
+        && data.textPayload is string && data.textPayload.size() >= 1 && data.textPayload.size() <= 16384
+        && (!('errorMessage' in data) || (data.errorMessage is string && data.errorMessage.size() <= 300))
+        && (!('printedByDevice' in data) || (data.printedByDevice is string && data.printedByDevice.size() <= 120))
+        && (!('printedAtIso' in data) || (data.printedAtIso is string && data.printedAtIso.size() <= 64))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -151,7 +192,7 @@ service cloud.firestore {
           'backupId', 'shopId', 'ownerUid', 'ownerEmail', 'reason', 'checksum',
           'createdAtIso', 'createdAtMs', 'shopProfile', 'summary',
           'categories', 'menuItems', 'tables', 'recentOrders', 'recentExpenses', 'recentShifts',
-          'createdAt', 'updatedAt'
+          'customers', 'createdAt', 'updatedAt'
         ])
         && data.backupId is string && data.backupId == backupId && isValidId(data.backupId)
         && data.shopId is string && data.shopId == shopId && isValidId(data.shopId)
@@ -169,6 +210,60 @@ service cloud.firestore {
         && data.recentOrders is list && data.recentOrders.size() <= 40 && (data.recentOrders.size() == 0 || data.recentOrders[0] is map)
         && data.recentExpenses is list && data.recentExpenses.size() <= 40 && (data.recentExpenses.size() == 0 || data.recentExpenses[0] is map)
         && data.recentShifts is list && data.recentShifts.size() <= 15 && (data.recentShifts.size() == 0 || data.recentShifts[0] is map)
+        && (!('customers' in data) || (data.customers is list && data.customers.size() <= 80 && (data.customers.size() == 0 || data.customers[0] is map)))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidShopVault(data, keyHash) {
+      return data.keys().hasAll([
+          'keyHash', 'shopId', 'ownerUid', 'checksum', 'shopProfile',
+          'categories', 'menuItems', 'tables', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'keyHash', 'shopId', 'ownerUid', 'checksum', 'shopProfile',
+          'summary', 'categories', 'menuItems', 'tables',
+          'recentOrders', 'recentExpenses', 'recentShifts',
+          'backupTimestampIso', 'backupTimestampMs', 'createdAt', 'updatedAt'
+        ])
+        && isValidKeyHash(keyHash)
+        && data.keyHash is string && data.keyHash == keyHash
+        && data.shopId is string && isValidId(data.shopId)
+        && data.ownerUid is string && isValidId(data.ownerUid)
+        && data.checksum is string && data.checksum.size() >= 1 && data.checksum.size() <= 32
+        && data.shopProfile is map
+        && (!('logoDataUrl' in data.shopProfile) || (data.shopProfile.logoDataUrl is string && data.shopProfile.logoDataUrl.size() <= 40000))
+        && (!('customBillQrImageDataUrl' in data.shopProfile) || (data.shopProfile.customBillQrImageDataUrl is string && data.shopProfile.customBillQrImageDataUrl.size() <= 40000))
+        && (!('summary' in data) || data.summary is map)
+        && data.categories is list && data.categories.size() <= 40 && (data.categories.size() == 0 || data.categories[0] is map)
+        && data.menuItems is list && data.menuItems.size() <= 120 && (data.menuItems.size() == 0 || data.menuItems[0] is map)
+        && data.tables is list && data.tables.size() <= 60 && (data.tables.size() == 0 || data.tables[0] is map)
+        && (!('recentOrders' in data) || (data.recentOrders is list && data.recentOrders.size() <= 40 && (data.recentOrders.size() == 0 || data.recentOrders[0] is map)))
+        && (!('recentExpenses' in data) || (data.recentExpenses is list && data.recentExpenses.size() <= 40 && (data.recentExpenses.size() == 0 || data.recentExpenses[0] is map)))
+        && (!('recentShifts' in data) || (data.recentShifts is list && data.recentShifts.size() <= 15 && (data.recentShifts.size() == 0 || data.recentShifts[0] is map)))
+        && (!('backupTimestampIso' in data) || (data.backupTimestampIso is string && data.backupTimestampIso.size() >= 8 && data.backupTimestampIso.size() <= 64))
+        && (!('backupTimestampMs' in data) || (data.backupTimestampMs is number && data.backupTimestampMs >= 0))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAndroidRelease(data, configId) {
+      return configId == 'androidRelease'
+        && data.keys().hasAll([
+          'releaseId', 'versionCode', 'versionName', 'apkUrl',
+          'releaseNotes', 'mandatory', 'updatedByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'releaseId', 'versionCode', 'versionName', 'apkUrl',
+          'releaseNotes', 'mandatory', 'updatedByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.releaseId == 'androidRelease'
+        && data.versionCode is number && data.versionCode >= 1 && data.versionCode <= 100000
+        && data.versionName is string && data.versionName.size() >= 1 && data.versionName.size() <= 32
+        && data.apkUrl is string && data.apkUrl.size() >= 10 && data.apkUrl.size() <= 500 && data.apkUrl.matches('^https://.*')
+        && data.releaseNotes is string && data.releaseNotes.size() <= 500
+        && data.mandatory is bool
+        && data.updatedByUid is string && isValidId(data.updatedByUid)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -302,7 +397,7 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'keyHash', 'licenseKey', 'issuedByUid', 'assignedShopId',
-          'shopLabel', 'plan', 'expiresAt', 'createdAt', 'updatedAt'
+          'shopLabel', 'assignedEmail', 'plan', 'expiresAt', 'createdAt', 'updatedAt'
         ])
         && isValidKeyHash(keyHash)
         && data.keyHash is string && data.keyHash == keyHash
@@ -310,6 +405,7 @@ service cloud.firestore {
         && data.issuedByUid is string && isValidId(data.issuedByUid)
         && data.assignedShopId is string && data.assignedShopId.size() >= 1 && data.assignedShopId.size() <= 64
         && (!('shopLabel' in data) || (data.shopLabel is string && data.shopLabel.size() <= 120))
+        && (!('assignedEmail' in data) || (data.assignedEmail is string && data.assignedEmail.size() <= 160))
         && data.plan in ['standard', 'pro_website', 'enterprise']
         && data.expiresAt is string && data.expiresAt.size() == 10 && data.expiresAt.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
         && data.createdAt is timestamp
@@ -438,6 +534,7 @@ service cloud.firestore {
           incoming().diff(existing()).affectedKeys().hasOnly([
             'ownerEmail', 'name', 'branch', 'city', 'currency', 'taxRate', 'taxMode',
             'businessType', 'websitePublished', 'websiteSlug', 'websiteCustomDomain',
+            'openingTime', 'closingTime', 'kdsAutoServeMinutes',
             'totalRevenue', 'settledCount', 'avgTicket',
             'totalExpenses', 'netProfit', 'openShiftCount', 'activeStaffCount', 'lowStockCount',
             'paymentSummary', 'channelSummary', 'topItems', 'updatedAt'
@@ -472,7 +569,9 @@ service cloud.firestore {
           && (
             isAdmin() ||
             incoming().diff(existing()).affectedKeys().hasOnly([
-              'status', 'subtotal', 'discountTotal', 'taxTotal', 'grandTotal', 'paidTotal', 'itemCount', 'paymentMethods', 'updatedAt'
+              'status', 'subtotal', 'discountTotal', 'taxTotal', 'grandTotal', 'paidTotal',
+              'itemCount', 'paymentMethods', 'tokenNumber', 'deliveryFeeAmount',
+              'riderName', 'customerName', 'businessDateKey', 'updatedAt'
             ])
           );
         allow delete: if isValidId(shopId) && isValidId(orderId)
@@ -526,6 +625,40 @@ service cloud.firestore {
           && incoming().updatedAt == request.time;
         allow update: if false;
         allow delete: if isValidId(shopId) && isValidId(backupId)
+          && (isShopOwner(shopId) || isAdmin());
+      }
+
+      match /printJobs/{jobId} {
+        allow get: if isValidId(shopId) && isValidId(jobId)
+          && (isShopOwner(shopId) || isAdmin());
+        allow list: if isValidId(shopId)
+          && isVerifiedUser()
+          && (resource.data.ownerUid == request.auth.uid || isAdmin());
+        allow create: if isValidId(shopId) && isValidId(jobId)
+          && isVerifiedUser()
+          && incoming().ownerUid == request.auth.uid
+          && isShopOwner(shopId)
+          && incoming().status == 'pending'
+          && isValidPrintJob(incoming(), shopId, jobId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(shopId) && isValidId(jobId)
+          && isVerifiedUser()
+          && (isShopOwner(shopId) || isAdmin())
+          && isValidPrintJob(incoming(), shopId, jobId)
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().shopId == existing().shopId
+          && incoming().jobId == existing().jobId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && existing().status != 'printed'
+          && (
+            isAdmin() ||
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'printedByDevice', 'printedAtIso', 'errorMessage', 'updatedAt'
+            ])
+          );
+        allow delete: if isValidId(shopId) && isValidId(jobId)
           && (isShopOwner(shopId) || isAdmin());
       }
     }
@@ -637,6 +770,49 @@ service cloud.firestore {
         allow delete: if isValidId(shopId) && isValidId(orderId)
           && (isShopOwner(shopId) || isAdmin());
       }
+    }
+
+    // Zero-PII License-Scoped Catalog & Branding Recovery Vault (enables new-device Shop Name + Key restore)
+    match /shopVaults/{keyHash} {
+      allow get: if isValidKeyHash(keyHash);
+      allow list: if isAdmin();
+      allow create: if isValidKeyHash(keyHash)
+        && isVerifiedUser()
+        && incoming().ownerUid == request.auth.uid
+        && isValidShopVault(incoming(), keyHash)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidKeyHash(keyHash)
+        && isVerifiedUser()
+        && (existing().ownerUid == request.auth.uid || isAdmin())
+        && isValidShopVault(incoming(), keyHash)
+        && incoming().keyHash == existing().keyHash
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().shopId == existing().shopId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidKeyHash(keyHash)
+        && isVerifiedUser()
+        && (existing().ownerUid == request.auth.uid || isAdmin());
+    }
+
+    // Public Provider-Managed Android APK Release Manifest
+    match /appConfig/{configId} {
+      allow get: if configId == 'androidRelease';
+      allow list: if isAdmin();
+      allow create: if configId == 'androidRelease'
+        && isAdmin()
+        && incoming().updatedByUid == request.auth.uid
+        && isValidAndroidRelease(incoming(), configId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if configId == 'androidRelease'
+        && isAdmin()
+        && isValidAndroidRelease(incoming(), configId)
+        && incoming().releaseId == existing().releaseId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if configId == 'androidRelease' && isAdmin();
     }
   }
 }

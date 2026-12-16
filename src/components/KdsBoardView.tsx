@@ -4,29 +4,35 @@ import {
   ChefHat,
   Clock,
   Flame,
+  Printer,
   RotateCcw,
   UtensilsCrossed,
 } from 'lucide-react';
 import type { KdsStatus, KdsTicket, KotStation } from '../types/pos';
-import { getKdsUrgencyLevel } from '../core/posEngine';
+import { getKdsAutoServeCountdown, getKdsUrgencyLevel } from '../core/posEngine';
 import { playPosBeep } from '../services/soundService';
 
 interface KdsBoardViewProps {
   tickets: KdsTicket[];
+  autoServeMinutes?: number;
   onAdvanceTicket: (ticketId: string, nextStatus: KdsStatus) => void;
   onToggleItemChecked: (ticketId: string, lineId: string) => void;
   onRecallTicket?: (ticketId: string) => void;
+  onPrintTicket?: (ticket: KdsTicket) => Promise<{ ok: boolean; message: string }>;
 }
 
 export const KdsBoardView: React.FC<KdsBoardViewProps> = ({
   tickets,
+  autoServeMinutes = 40,
   onAdvanceTicket,
   onToggleItemChecked,
   onRecallTicket,
+  onPrintTicket,
 }) => {
   const [nowMs, setNowMs] = useState(Date.now());
   const [stationFilter, setStationFilter] = useState<'all' | KotStation>('all');
   const [statusView, setStatusView] = useState<'active' | 'served'>('active');
+  const [kdsToast, setKdsToast] = useState<{ ok: boolean; text: string } | null>(null);
 
   useEffect(() => {
     const id = setInterval(() => setNowMs(Date.now()), 10000);
@@ -62,21 +68,22 @@ export const KdsBoardView: React.FC<KdsBoardViewProps> = ({
   );
 
   return (
-    <div className="flex-1 min-h-0 flex flex-col p-5 gap-4 overflow-hidden">
+    <div className="flex-1 min-h-0 flex flex-col p-3 sm:p-5 gap-3 sm:gap-4 overflow-hidden">
       {/* KDS Top Toolbar */}
-      <div className="glass-bubble-panel rounded-[22px] p-4 flex flex-wrap items-center justify-between gap-4 shrink-0">
+      <div className="glass-bubble-panel rounded-[22px] p-3.5 sm:p-4 flex flex-wrap items-center justify-between gap-3 shrink-0">
         <div>
           <h1 className="text-lg font-extrabold text-slate-900 dark:text-white flex items-center gap-2">
             <ChefHat className="h-5 w-5 text-blue-600 dark:text-blue-400" />
             Kitchen Display System (KDS)
           </h1>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            0–5m Emerald · 5–12m Amber · 12m+ Urgent Rose · Tap items to strike off
+            0–5m Emerald · 5–12m Amber · 12m+ Urgent Rose ·{' '}
+            {autoServeMinutes > 0 ? `Auto-serve: ${autoServeMinutes}m` : 'Manual serve'} · Tap items to strike off
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="flex items-center gap-1 p-1 bubble-dock rounded-full">
+        <div className="flex flex-wrap items-center gap-2 max-w-full">
+          <div className="flex items-center gap-1 p-1 bubble-dock rounded-full max-w-full overflow-x-auto no-scrollbar">
             {(
               [
                 { id: 'all', label: 'All Stations' },
@@ -103,7 +110,7 @@ export const KdsBoardView: React.FC<KdsBoardViewProps> = ({
             ))}
           </div>
 
-          <div className="flex items-center gap-1 p-1 bubble-dock rounded-full">
+          <div className="flex items-center gap-1 p-1 bubble-dock rounded-full max-w-full overflow-x-auto no-scrollbar">
             <button
               type="button"
               onClick={() => {
@@ -154,7 +161,7 @@ export const KdsBoardView: React.FC<KdsBoardViewProps> = ({
 
       {/* All-Day Prep Count Summary Strip */}
       {statusView === 'active' && allDayPrepItems.length > 0 && (
-        <div className="glass-bubble-panel rounded-[20px] px-4 py-2.5 flex items-center gap-2 overflow-x-auto pos-scroll shrink-0">
+        <div className="glass-bubble-panel rounded-[20px] px-4 py-2.5 flex items-center gap-2 overflow-x-auto no-scrollbar shrink-0">
           <span className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400 whitespace-nowrap shrink-0 mr-1">
             All-Day Prep:
           </span>
@@ -172,6 +179,18 @@ export const KdsBoardView: React.FC<KdsBoardViewProps> = ({
         </div>
       )}
 
+      {kdsToast && (
+        <div
+          className={`rounded-2xl px-4 py-2 text-xs font-semibold border shrink-0 ${
+            kdsToast.ok
+              ? 'bg-emerald-50/90 dark:bg-emerald-950/60 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300'
+              : 'bg-rose-50/90 dark:bg-rose-950/60 border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-300'
+          }`}
+        >
+          {kdsToast.text}
+        </div>
+      )}
+
       {/* Live KDS Ticket Grid */}
       <div className="flex-1 min-h-0 overflow-y-auto pos-scroll">
         {filteredTickets.length === 0 ? (
@@ -180,9 +199,13 @@ export const KdsBoardView: React.FC<KdsBoardViewProps> = ({
             <p>No {statusView} kitchen tickets in this station view.</p>
           </div>
         ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4 pb-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3 sm:gap-4 pb-4">
             {filteredTickets.map((ticket) => {
               const urgency = getKdsUrgencyLevel(ticket.createdAt, nowMs);
+              const autoCountdown =
+                ticket.status !== 'served' && autoServeMinutes > 0
+                  ? getKdsAutoServeCountdown(ticket.createdAt, autoServeMinutes, nowMs)
+                  : null;
               const urgencyBadge =
                 urgency.level === 'rose'
                   ? 'bg-rose-600 text-white ring-2 ring-rose-300 dark:ring-rose-500/40'
@@ -215,12 +238,19 @@ export const KdsBoardView: React.FC<KdsBoardViewProps> = ({
                           {ticket.waiterName}
                         </div>
                       </div>
-                      <span
-                        className={`px-2 py-1 rounded-md font-mono text-[11px] font-bold flex items-center gap-1 whitespace-nowrap shrink-0 ${urgencyBadge}`}
-                      >
-                        <Clock className="h-3 w-3 shrink-0" />
-                        {urgency.label}
-                      </span>
+                      <div className="flex flex-col items-end gap-1 shrink-0">
+                        <span
+                          className={`px-2 py-1 rounded-md font-mono text-[11px] font-bold flex items-center gap-1 whitespace-nowrap ${urgencyBadge}`}
+                        >
+                          <Clock className="h-3 w-3 shrink-0" />
+                          {urgency.label}
+                        </span>
+                        {autoCountdown && (
+                          <span className="font-mono text-[10px] text-slate-300 tabular-nums whitespace-nowrap">
+                            Auto in {autoCountdown.remainingMinutes}m
+                          </span>
+                        )}
+                      </div>
                     </div>
 
                     {/* Ticket Line Items (Tap to strike off) */}
@@ -266,7 +296,29 @@ export const KdsBoardView: React.FC<KdsBoardViewProps> = ({
                   </div>
 
                   {/* Workflow Advance Buttons (iPhone 3D Bubbles) */}
-                  <div className="p-3 border-t border-slate-200/70 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50">
+                  <div className="p-3 border-t border-slate-200/70 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50 flex items-center gap-2">
+                    {onPrintTicket && (
+                      <button
+                        type="button"
+                        aria-label={`Print KOT #${String(ticket.tokenNumber).padStart(3, '0')}`}
+                        title="Print this KOT directly to Kitchen Printer"
+                        onClick={async () => {
+                          playPosBeep('tap');
+                          const res = await onPrintTicket(ticket);
+                          if (!res.ok) playPosBeep('error');
+                          setKdsToast({
+                            ok: res.ok,
+                            text: res.ok
+                              ? `Printed KOT #${String(ticket.tokenNumber).padStart(3, '0')}: ${res.message}`
+                              : `KOT print failed: ${res.message}`,
+                          });
+                          setTimeout(() => setKdsToast(null), 3200);
+                        }}
+                        className="h-11 w-11 rounded-full btn-3d-surface flex items-center justify-center shrink-0"
+                      >
+                        <Printer className="h-4 w-4 text-slate-700 dark:text-slate-200" />
+                      </button>
+                    )}
                     {ticket.status === 'queued' && (
                       <button
                         type="button"
@@ -274,7 +326,7 @@ export const KdsBoardView: React.FC<KdsBoardViewProps> = ({
                           playPosBeep('kot');
                           onAdvanceTicket(ticket.id, 'cooking');
                         }}
-                        className="h-11 w-full rounded-full btn-3d-amber text-xs font-extrabold flex items-center justify-center gap-1.5"
+                        className="h-11 flex-1 rounded-full btn-3d-amber text-xs font-extrabold flex items-center justify-center gap-1.5"
                       >
                         <Flame className="h-4 w-4" />
                         Start Cooking
@@ -287,7 +339,7 @@ export const KdsBoardView: React.FC<KdsBoardViewProps> = ({
                           playPosBeep('add');
                           onAdvanceTicket(ticket.id, 'ready');
                         }}
-                        className="h-11 w-full rounded-full btn-3d-emerald text-xs font-extrabold flex items-center justify-center gap-1.5"
+                        className="h-11 flex-1 rounded-full btn-3d-emerald text-xs font-extrabold flex items-center justify-center gap-1.5"
                       >
                         <CheckCircle2 className="h-4 w-4" />
                         Mark Ready
@@ -300,16 +352,18 @@ export const KdsBoardView: React.FC<KdsBoardViewProps> = ({
                           playPosBeep('settle');
                           onAdvanceTicket(ticket.id, 'served');
                         }}
-                        className="h-11 w-full rounded-full btn-3d-primary text-xs font-extrabold flex items-center justify-center gap-1.5"
+                        className="h-11 flex-1 rounded-full btn-3d-primary text-xs font-extrabold flex items-center justify-center gap-1.5"
                       >
                         <UtensilsCrossed className="h-4 w-4" />
                         Mark Served
                       </button>
                     )}
                     {ticket.status === 'served' && (
-                      <div className="flex items-center justify-between gap-2">
+                      <div className="flex-1 flex items-center justify-between gap-2">
                         <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-400">
-                          Completed &amp; Served
+                          {ticket.autoServed
+                            ? `Auto-Served (${autoServeMinutes}m)`
+                            : 'Completed & Served'}
                         </span>
                         {onRecallTicket && (
                           <button

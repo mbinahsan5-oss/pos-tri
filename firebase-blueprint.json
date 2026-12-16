@@ -120,6 +120,17 @@
         "channelSummary": {
           "type": "object"
         },
+        "openingTime": {
+          "type": "string",
+          "maxLength": 10
+        },
+        "closingTime": {
+          "type": "string",
+          "maxLength": 10
+        },
+        "kdsAutoServeMinutes": {
+          "type": "number"
+        },
         "topItems": {
           "type": "array"
         },
@@ -181,7 +192,7 @@
         },
         "status": {
           "type": "string",
-          "enum": ["open", "settled", "held", "voided"]
+          "enum": ["open", "settled", "held", "voided", "refunded"]
         },
         "cashierName": {
           "type": "string",
@@ -207,6 +218,24 @@
         },
         "paymentMethods": {
           "type": "array"
+        },
+        "tokenNumber": {
+          "type": "number"
+        },
+        "deliveryFeeAmount": {
+          "type": "number"
+        },
+        "riderName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "customerName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "businessDateKey": {
+          "type": "string",
+          "maxLength": 16
         },
         "orderCreatedAt": {
           "type": "string",
@@ -358,6 +387,9 @@
           "type": "array"
         },
         "recentShifts": {
+          "type": "array"
+        },
+        "customers": {
           "type": "array"
         },
         "createdAt": {
@@ -757,6 +789,11 @@
           "type": "string",
           "maxLength": 120
         },
+        "assignedEmail": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 160
+        },
         "plan": {
           "type": "string",
           "enum": ["standard", "pro_website", "enterprise"]
@@ -785,6 +822,230 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "ShopVault": {
+      "title": "ShopVault",
+      "description": "Zero-PII license-key-scoped shop catalog, branding (dark-fill logo & custom QR), tables, and recent operational orders/expenses/shifts recovery snapshot.",
+      "type": "object",
+      "properties": {
+        "keyHash": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "shopId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "checksum": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "shopProfile": {
+          "type": "object"
+        },
+        "summary": {
+          "type": "object"
+        },
+        "categories": {
+          "type": "array"
+        },
+        "menuItems": {
+          "type": "array"
+        },
+        "tables": {
+          "type": "array"
+        },
+        "recentOrders": {
+          "type": "array"
+        },
+        "recentExpenses": {
+          "type": "array"
+        },
+        "recentShifts": {
+          "type": "array"
+        },
+        "backupTimestampIso": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "backupTimestampMs": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "keyHash",
+        "shopId",
+        "ownerUid",
+        "checksum",
+        "shopProfile",
+        "categories",
+        "menuItems",
+        "tables",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AndroidRelease": {
+      "title": "AndroidRelease",
+      "description": "Master provider-published Android APK release metadata for data-safe in-app updates.",
+      "type": "object",
+      "properties": {
+        "releaseId": {
+          "type": "string",
+          "maxLength": 32,
+          "pattern": "^androidRelease$"
+        },
+        "versionCode": {
+          "type": "number"
+        },
+        "versionName": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "apkUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "releaseNotes": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "mandatory": {
+          "type": "boolean"
+        },
+        "updatedByUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "releaseId",
+        "versionCode",
+        "versionName",
+        "apkUrl",
+        "releaseNotes",
+        "mandatory",
+        "updatedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PrintJob": {
+      "title": "PrintJob",
+      "description": "Remote print relay job sent from mobile or secondary terminal to counter tablet thermal/KOT printer.",
+      "type": "object",
+      "properties": {
+        "jobId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "shopId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sourceDeviceId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "sourceDeviceName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "jobType": {
+          "type": "string",
+          "enum": ["customer_receipt", "kitchen_kot", "delivery_slip"]
+        },
+        "targetPrinter": {
+          "type": "string",
+          "enum": ["customer", "kot"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "printing", "printed", "failed"]
+        },
+        "orderNumber": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "tokenNumber": {
+          "type": "number"
+        },
+        "copies": {
+          "type": "number"
+        },
+        "orderSnapshotJson": {
+          "type": "string",
+          "maxLength": 32768
+        },
+        "textPayload": {
+          "type": "string",
+          "maxLength": 16384
+        },
+        "errorMessage": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "printedByDevice": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "printedAtIso": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "jobId",
+        "shopId",
+        "ownerUid",
+        "sourceDeviceId",
+        "sourceDeviceName",
+        "jobType",
+        "targetPrinter",
+        "status",
+        "textPayload",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -808,6 +1069,10 @@
       "schema": { "$ref": "#/entities/CloudBackup" },
       "description": "1-minute and event-driven Google-account branch backup snapshots."
     },
+    "/shops/{shopId}/printJobs/{jobId}": {
+      "schema": { "$ref": "#/entities/PrintJob" },
+      "description": "Remote print jobs queued from mobile terminals and printed automatically on counter tablet."
+    },
     "/publicShops/{shopId}": {
       "schema": { "$ref": "#/entities/PublicStorefront" },
       "description": "Public storefront profile published for website visitors."
@@ -827,6 +1092,14 @@
     "/adminLicenses/{keyHash}": {
       "schema": { "$ref": "#/entities/AdminIssuedLicense" },
       "description": "Master provider private key vault accessible only to admin email."
+    },
+    "/shopVaults/{keyHash}": {
+      "schema": { "$ref": "#/entities/ShopVault" },
+      "description": "Zero-PII license-key-scoped shop catalog & branding recovery vault for new devices."
+    },
+    "/appConfig/{configId}": {
+      "schema": { "$ref": "#/entities/AndroidRelease" },
+      "description": "Provider-managed Android APK update manifest."
     }
   }
 }

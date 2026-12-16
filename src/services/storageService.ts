@@ -20,6 +20,7 @@ export interface ShopRegistryEntry {
   websiteSlug?: string;
   websitePublished?: boolean;
   websiteCustomDomain?: string;
+  emailBackupConnectedEmail?: string;
   createdAt: string;
 }
 
@@ -34,13 +35,18 @@ export function deriveShopWebsiteSlug(name: string, shopId: string): string {
 
 const REGISTRY_KEY = 'butterpos__registry_shops';
 const ACTIVE_SHOP_KEY = 'butterpos__active_shop_id';
+const TERMINAL_CONNECTED_SHOP_KEY = 'butterpos__terminal_connected_shop';
 const MART_SEEDED_KEY = 'butterpos__mart_seeded_v1';
 
 export const DEFAULT_AUTO_BACKUP_SETTINGS: AutoBackupSettings = {
   enabled: true,
   intervalMinutes: 1,
   backupOnSettlement: true,
+  backupOnShiftOpen: true,
   backupOnShiftClose: true,
+  backupOnCatalogChange: true,
+  backupOnAppHide: true,
+  autoRetryOnReconnect: true,
   maxLocalSnapshots: 12,
 };
 
@@ -78,13 +84,74 @@ function toRegistryEntry(db: ShopDatabase): ShopRegistryEntry {
     websiteSlug: db.shop.websiteSlug || deriveShopWebsiteSlug(db.shop.name, db.shop.shop_id),
     websitePublished: Boolean(db.shop.websitePublished),
     websiteCustomDomain: db.shop.websiteCustomDomain,
+    emailBackupConnectedEmail: db.shop.emailBackup?.connectedEmail || db.shop.cloudOwnerEmail,
     createdAt: db.shop.createdAt,
   };
 }
 
+interface TrivoxAndroidMirrorBridge {
+  saveTerminalMirror?: (shopId: string, json: string) => string;
+  readTerminalMirror?: (shopId: string) => string;
+  saveRegistryMirror?: (json: string) => string;
+  readRegistryMirror?: () => string;
+}
+
+function getAndroidMirrorBridge(): TrivoxAndroidMirrorBridge | null {
+  if (typeof window === 'undefined') return null;
+  const w = window as unknown as { TrivoxAndroidBackup?: TrivoxAndroidMirrorBridge };
+  return w.TrivoxAndroidBackup || null;
+}
+
+function syncRegistryToNativeMirror(list: ShopRegistryEntry[]): void {
+  try {
+    getAndroidMirrorBridge()?.saveRegistryMirror?.(JSON.stringify(list));
+  } catch {
+    // ignore native mirror error
+  }
+}
+
+export function hydrateRegistryFromNativeMirror(): ShopRegistryEntry[] | null {
+  try {
+    const raw = getAndroidMirrorBridge()?.readRegistryMirror?.();
+    if (!raw || raw.length < 3) return null;
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed) || parsed.length === 0) return null;
+    const existingRaw = localStorage.getItem(REGISTRY_KEY);
+    if (!existingRaw) {
+      localStorage.setItem(REGISTRY_KEY, JSON.stringify(parsed));
+    }
+    return parsed as ShopRegistryEntry[];
+  } catch {
+    return null;
+  }
+}
+
+export function hydrateShopFromNativeMirror(shopId: string): ShopDatabase | null {
+  try {
+    const raw = getAndroidMirrorBridge()?.readTerminalMirror?.(shopId);
+    if (!raw || raw.length < 20) return null;
+    const parsed = JSON.parse(raw) as ShopDatabase;
+    if (!parsed?.shop?.shop_id) return null;
+    for (const col of COLLECTIONS) {
+      const val = col === 'autoBackup' ? parsed.autoBackup ?? DEFAULT_AUTO_BACKUP_SETTINGS : parsed[col];
+      localStorage.setItem(storageKey(parsed.shop.shop_id, col), JSON.stringify(val));
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
 export function getRegisteredShops(): ShopRegistryEntry[] {
   try {
-    const raw = localStorage.getItem(REGISTRY_KEY);
+    let raw = localStorage.getItem(REGISTRY_KEY);
+    if (!raw) {
+      const nativeRecovered = hydrateRegistryFromNativeMirror();
+      if (nativeRecovered && nativeRecovered.length > 0) {
+        return nativeRecovered;
+      }
+      raw = localStorage.getItem(REGISTRY_KEY);
+    }
     if (raw) {
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed) && parsed.length > 0) {
@@ -95,6 +162,7 @@ export function getRegisteredShops(): ShopRegistryEntry[] {
           const nextList = [...list, toRegistryEntry(martDb)];
           localStorage.setItem(REGISTRY_KEY, JSON.stringify(nextList));
           localStorage.setItem(MART_SEEDED_KEY, '1');
+          syncRegistryToNativeMirror(nextList);
           return nextList;
         }
         return list;
@@ -111,6 +179,7 @@ export function getRegisteredShops(): ShopRegistryEntry[] {
   localStorage.setItem(REGISTRY_KEY, JSON.stringify(entries));
   localStorage.setItem(ACTIVE_SHOP_KEY, sample.shop.shop_id);
   localStorage.setItem(MART_SEEDED_KEY, '1');
+  syncRegistryToNativeMirror(entries);
   return entries;
 }
 
@@ -119,6 +188,7 @@ export function registerShopEntry(entry: ShopRegistryEntry): ShopRegistryEntry[]
   const idx = list.findIndex((s) => s.shop_id === entry.shop_id);
   const updated = idx >= 0 ? list.map((s) => (s.shop_id === entry.shop_id ? entry : s)) : [...list, entry];
   localStorage.setItem(REGISTRY_KEY, JSON.stringify(updated));
+  syncRegistryToNativeMirror(updated);
   return updated;
 }
 
@@ -137,16 +207,58 @@ export function setActiveShopId(shopId: string): void {
   localStorage.setItem(ACTIVE_SHOP_KEY, shopId);
 }
 
+export function getConnectedTerminalShopId(): string | null {
+  try {
+    const raw = localStorage.getItem(TERMINAL_CONNECTED_SHOP_KEY);
+    const trimmed = raw ? raw.trim() : '';
+    return trimmed.length > 0 ? trimmed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function setConnectedTerminalShopId(shopId: string | null): void {
+  try {
+    if (!shopId || !shopId.trim()) {
+      localStorage.removeItem(TERMINAL_CONNECTED_SHOP_KEY);
+    } else {
+      localStorage.setItem(TERMINAL_CONNECTED_SHOP_KEY, shopId.trim());
+    }
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function hasLocalShopDatabase(shopId: string): boolean {
+  try {
+    if (localStorage.getItem(storageKey(shopId, 'shop'))) return true;
+    return Boolean(hydrateShopFromNativeMirror(shopId));
+  } catch {
+    return false;
+  }
+}
+
 export function loadShopDatabase(shopId: string): ShopDatabase {
   const fallback =
     shopId === GROCERY_SHOP_ID ? createSampleGroceryDatabase() : createSampleShopDatabase();
-  const rawShop = localStorage.getItem(storageKey(shopId, 'shop'));
+  let rawShop = localStorage.getItem(storageKey(shopId, 'shop'));
+  if (!rawShop) {
+    const recovered = hydrateShopFromNativeMirror(shopId);
+    if (recovered) {
+      return recovered;
+    }
+    rawShop = localStorage.getItem(storageKey(shopId, 'shop'));
+  }
   if (!rawShop) {
     if (shopId === DEFAULT_SHOP_ID || shopId === GROCERY_SHOP_ID) {
       saveShopDatabase(fallback);
       return fallback;
     }
-    throw new Error(`Shop database not found for ${shopId}`);
+    // Never crash the app when localStorage lost this shop (private browsing,
+    // quota pressure or cleared site data). Return an in-memory fallback
+    // WITHOUT persisting it — the IndexedDB mirror recovery in App restores
+    // the real data, and saving here would overwrite that snapshot.
+    return fallback;
   }
 
   const db: Record<string, unknown> = {};
@@ -168,11 +280,33 @@ export function loadShopDatabase(shopId: string): ShopDatabase {
 
 export function saveShopDatabase(db: ShopDatabase): void {
   const shopId = db.shop.shop_id;
+  const failedCols: string[] = [];
   for (const col of COLLECTIONS) {
     const val = col === 'autoBackup' ? db.autoBackup ?? DEFAULT_AUTO_BACKUP_SETTINGS : db[col];
-    localStorage.setItem(storageKey(shopId, col), JSON.stringify(val));
+    try {
+      localStorage.setItem(storageKey(shopId, col), JSON.stringify(val));
+    } catch (err) {
+      // Quota exceeded or storage blocked: keep going — the IndexedDB mirror
+      // below still receives the full database, and the app must not crash.
+      failedCols.push(col);
+      console.warn(`Trivox POS: could not persist "${col}" to local storage:`, err);
+    }
+  }
+  if (failedCols.length > 0 && typeof window !== 'undefined') {
+    try {
+      window.dispatchEvent(
+        new CustomEvent('trivox:storage-partial-failure', { detail: { collections: failedCols } })
+      );
+    } catch {
+      // ignore — event dispatch unavailable
+    }
   }
   mirrorToIndexedDb(shopId, db).catch(() => {});
+  try {
+    getAndroidMirrorBridge()?.saveTerminalMirror?.(shopId, JSON.stringify(db));
+  } catch {
+    // ignore native mirror errors
+  }
 }
 
 export function saveShopCollection<K extends keyof ShopDatabase>(
@@ -180,7 +314,22 @@ export function saveShopCollection<K extends keyof ShopDatabase>(
   collection: K,
   value: ShopDatabase[K]
 ): void {
-  localStorage.setItem(storageKey(shopId, String(collection)), JSON.stringify(value));
+  try {
+    localStorage.setItem(storageKey(shopId, String(collection)), JSON.stringify(value));
+  } catch (err) {
+    console.warn(`Trivox POS: could not persist "${String(collection)}" to local storage:`, err);
+    if (typeof window !== 'undefined') {
+      try {
+        window.dispatchEvent(
+          new CustomEvent('trivox:storage-partial-failure', {
+            detail: { collections: [String(collection)] },
+          })
+        );
+      } catch {
+        // ignore
+      }
+    }
+  }
 }
 
 // IndexedDB mirror for offline resilience, rolling auto-backup vault & handle storage
@@ -220,6 +369,28 @@ async function mirrorToIndexedDb(shopId: string, data: ShopDatabase): Promise<vo
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
   });
+}
+
+/**
+ * Read the IndexedDB shop snapshot written by saveShopDatabase.
+ * Used to recover a shop when localStorage lost it (quota pressure,
+ * private browsing, or cleared site data) — the mirror is the offline safety net.
+ */
+export async function loadShopDatabaseFromIdb(shopId: string): Promise<ShopDatabase | null> {
+  try {
+    const idb = await openOfflineIdb();
+    return await new Promise<ShopDatabase | null>((resolve) => {
+      const tx = idb.transaction('shop_snapshots', 'readonly');
+      const req = tx.objectStore('shop_snapshots').get(storageKey(shopId, 'snapshot'));
+      req.onsuccess = () => {
+        const val = req.result as ShopDatabase | undefined;
+        resolve(val && val.shop?.shop_id ? val : null);
+      };
+      req.onerror = () => resolve(null);
+    });
+  } catch {
+    return null;
+  }
 }
 
 export async function saveDirectoryHandleToIdb(shopId: string, handle: FileSystemDirectoryHandle): Promise<void> {

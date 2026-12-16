@@ -10,12 +10,13 @@ import {
   HardDrive,
   LayoutGrid,
   Lock,
+  MessageCircle,
   Moon,
+  MoreHorizontal,
   Package,
   Printer,
   QrCode,
   ReceiptText,
-  Rocket,
   Settings,
   ShoppingBag,
   Sun,
@@ -24,8 +25,10 @@ import {
   VolumeX,
   Wallet,
   WifiOff,
+  X,
 } from 'lucide-react';
 import type { DiskAutoBackupStatus, NavTab, ShopConfig, StaffUser } from '../types/pos';
+import type { AndroidReleaseManifest } from '../services/firebaseSyncService';
 import { getAllowedTabsForRole } from '../core/posEngine';
 import { useOnlineStatus, usePWAInstall } from '../hooks/usePWAInstall';
 import { playPosBeep } from '../services/soundService';
@@ -47,9 +50,15 @@ interface AppShellProps {
   onOpenWebOrders?: () => void;
   onOpenRemoteAnalytics?: () => void;
   onOpenShopQr?: () => void;
-  onOpenPublishGuide?: () => void;
   diskStatus: DiskAutoBackupStatus;
   onQuickLinkDisk: () => void;
+  autoLandBanner?: { id: string; text: string; source: 'website' | 'whatsapp' } | null;
+  onDismissAutoLandBanner?: () => void;
+  onJumpToAutoLandedOrder?: () => void;
+  printRelayBanner?: string | null;
+  onDismissPrintRelayBanner?: () => void;
+  availableApkUpdate?: AndroidReleaseManifest | null;
+  onOpenApkUpdate?: () => void;
   children: React.ReactNode;
 }
 
@@ -88,35 +97,54 @@ export const AppShell: React.FC<AppShellProps> = ({
   onOpenWebOrders,
   onOpenRemoteAnalytics,
   onOpenShopQr,
-  onOpenPublishGuide,
   diskStatus,
   onQuickLinkDisk,
+  autoLandBanner,
+  onDismissAutoLandBanner,
+  onJumpToAutoLandedOrder,
+  printRelayBanner,
+  onDismissPrintRelayBanner,
+  availableApkUpdate,
+  onOpenApkUpdate,
   children,
 }) => {
   const [expandedRail, setExpandedRail] = useState(false);
   const [showIosGuide, setShowIosGuide] = useState(false);
+  const [showMobileMoreSheet, setShowMobileMoreSheet] = useState(false);
   const isOnline = useOnlineStatus();
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const allowedTabs = getAllowedTabsForRole(currentUser.role);
+  const visibleNavItems = NAV_ITEMS.filter((item) => {
+    if (!allowedTabs.includes(item.id)) return false;
+    if (shop.businessType === 'mart_grocery' && (item.id === 'tables' || item.id === 'kds')) {
+      return false;
+    }
+    return true;
+  });
+  const primaryMobileTabs =
+    visibleNavItems.length <= 4 ? visibleNavItems : visibleNavItems.slice(0, 3);
+  const overflowMobileTabs =
+    visibleNavItems.length <= 4 ? [] : visibleNavItems.slice(3);
+  const overflowHasActiveTab = overflowMobileTabs.some((t) => t.id === activeTab);
 
   return (
-    <div className="h-screen w-screen overflow-hidden flex flex-col transition-colors">
+    <div className="h-dvh w-full max-w-full overflow-hidden flex flex-col transition-colors">
       {/* Frosted Top Navigation Bar */}
-      <header className="h-14 glass-bubble-panel border-x-0 border-t-0 px-4 flex items-center justify-between shrink-0 z-20">
-        <div className="flex items-center gap-3 min-w-0">
+      <header className="h-13 sm:h-14 pt-safe glass-bubble-panel border-x-0 border-t-0 px-2.5 sm:px-4 flex items-center justify-between gap-2 shrink-0 z-20">
+        <div className="flex items-center gap-2 sm:gap-3 min-w-0">
           {shop.logoDataUrl ? (
             <img
               src={shop.logoDataUrl}
               alt={`${shop.name} logo`}
-              className="h-9 w-9 rounded-[12px] object-cover border border-slate-200/80 dark:border-slate-700 bg-white shrink-0 shadow-xs"
+              className="h-8 w-8 sm:h-9 sm:w-9 rounded-[11px] sm:rounded-[12px] object-cover border border-slate-200/80 dark:border-slate-700 bg-white shrink-0 shadow-xs"
             />
           ) : (
-            <div className="h-9 w-9 rounded-[12px] btn-3d-primary flex items-center justify-center font-extrabold text-sm shrink-0">
+            <div className="h-8 w-8 sm:h-9 sm:w-9 rounded-[11px] sm:rounded-[12px] btn-3d-primary flex items-center justify-center font-extrabold text-sm shrink-0">
               {shop.name.charAt(0).toUpperCase()}
             </div>
           )}
           <div className="flex items-center gap-2 min-w-0">
-            <span className="text-[15px] font-extrabold tracking-tight text-slate-900 dark:text-white whitespace-nowrap truncate">
+            <span className="text-sm sm:text-[15px] font-extrabold tracking-tight text-slate-900 dark:text-white whitespace-nowrap truncate max-w-[140px] sm:max-w-[260px] md:max-w-none">
               {shop.name}
             </span>
             <span className="hidden sm:inline text-xs text-slate-400">·</span>
@@ -126,11 +154,11 @@ export const AppShell: React.FC<AppShellProps> = ({
           </div>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
           {!isOnline && (
-            <div className="h-8 px-3 rounded-full bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-300 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap">
+            <div className="h-8 px-2 sm:px-3 rounded-full bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-300 text-xs font-semibold flex items-center gap-1 whitespace-nowrap">
               <WifiOff className="h-3.5 w-3.5" />
-              <span>Offline</span>
+              <span className="hidden sm:inline">Offline</span>
             </div>
           )}
 
@@ -196,25 +224,10 @@ export const AppShell: React.FC<AppShellProps> = ({
                 onOpenShopQr();
               }}
               title="Open scannable Shop Website QR Code & Poster"
-              className="h-8 px-3 rounded-full btn-3d-surface text-xs font-bold flex items-center gap-1.5 whitespace-nowrap"
+              className="hidden sm:flex h-8 px-3 rounded-full btn-3d-surface text-xs font-bold items-center gap-1.5 whitespace-nowrap"
             >
               <QrCode className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
-              <span className="hidden sm:inline">Shop QR</span>
-            </button>
-          )}
-
-          {onOpenPublishGuide && (
-            <button
-              type="button"
-              onClick={() => {
-                playPosBeep('tap');
-                onOpenPublishGuide();
-              }}
-              title="Publish Online, Android/BlissOS APK & Sound Studio"
-              className="h-8 px-3 rounded-full btn-3d-surface text-xs font-bold flex items-center gap-1.5 whitespace-nowrap"
-            >
-              <Rocket className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
-              <span className="hidden md:inline">Publish &amp; APK</span>
+              <span>Shop QR</span>
             </button>
           )}
 
@@ -238,13 +251,19 @@ export const AppShell: React.FC<AppShellProps> = ({
           <button
             type="button"
             onClick={onQuickLinkDisk}
-            className={`hidden xl:flex h-8 px-3 rounded-full text-xs font-bold items-center gap-1.5 whitespace-nowrap ${
+            className={`hidden sm:flex h-8 px-2.5 sm:px-3 rounded-full text-xs font-bold items-center gap-1.5 whitespace-nowrap ${
               diskStatus.linked ? 'btn-3d-emerald' : 'btn-3d-surface'
             }`}
-            title="Layer 2 Auto-Backup Folder"
+            title={
+              diskStatus.linked
+                ? `Backup Drive linked: ${diskStatus.folderName}`
+                : 'Link Backup Drive Folder (Local / Google Drive)'
+            }
           >
-            <HardDrive className="h-3.5 w-3.5" />
-            <span>{diskStatus.linked ? `Drive: ${diskStatus.folderName}` : 'Backup Drive'}</span>
+            <HardDrive className="h-3.5 w-3.5 shrink-0" />
+            <span className="max-w-[140px] truncate">
+              {diskStatus.linked ? `Drive: ${diskStatus.folderName}` : 'Backup Drive'}
+            </span>
           </button>
 
           <button
@@ -258,11 +277,26 @@ export const AppShell: React.FC<AppShellProps> = ({
             <span>{openShiftActive ? 'Shift Open' : 'Shift Closed'}</span>
           </button>
 
+          {availableApkUpdate && onOpenApkUpdate && (
+            <button
+              type="button"
+              onClick={() => {
+                playPosBeep('tap');
+                onOpenApkUpdate();
+              }}
+              title={`New POS APK v${availableApkUpdate.versionName} available (Data-Safe Update)`}
+              className="hidden sm:flex h-8 px-3 rounded-full btn-3d-amber text-xs font-bold items-center gap-1.5 whitespace-nowrap"
+            >
+              <Download className="h-3.5 w-3.5" />
+              <span>Update v{availableApkUpdate.versionName}</span>
+            </button>
+          )}
+
           {!isInstalled && (isInstallable || isIOS) && (
             <button
               type="button"
               onClick={() => (isInstallable ? install() : setShowIosGuide(true))}
-              className="h-8 px-3 rounded-full btn-3d-primary text-xs font-bold flex items-center gap-1.5 whitespace-nowrap"
+              className="hidden sm:flex h-8 px-3 rounded-full btn-3d-primary text-xs font-bold items-center gap-1.5 whitespace-nowrap"
             >
               <Download className="h-3.5 w-3.5" />
               <span>Install App</span>
@@ -283,31 +317,27 @@ export const AppShell: React.FC<AppShellProps> = ({
               playPosBeep('tap');
               onLockScreen();
             }}
-            className="h-9 px-3.5 rounded-full btn-3d-dark text-xs font-bold flex items-center gap-1.5 whitespace-nowrap"
+            aria-label="Lock or Switch Staff"
+            className="h-8 sm:h-9 px-2.5 sm:px-3.5 rounded-full btn-3d-dark text-xs font-bold flex items-center gap-1.5 whitespace-nowrap"
           >
             <Lock className="h-3.5 w-3.5" />
-            <span>Lock / Switch</span>
+            <span className="hidden xs:inline sm:inline">Lock</span>
+            <span className="hidden md:inline">/ Switch</span>
           </button>
         </div>
       </header>
 
       {/* Main Shell Body */}
       <div className="flex-1 flex min-h-0 overflow-hidden">
-        {/* Left Navigation Dock (84px collapsed or 214px expanded) */}
+        {/* Tablet & Desktop Left Navigation Dock (hidden on mobile; 84px collapsed or 214px expanded) */}
         <nav
           aria-label="POS Modules"
-          className={`glass-bubble-panel border-y-0 border-l-0 flex flex-col justify-between py-2.5 shrink-0 transition-all duration-150 ${
+          className={`hidden md:flex glass-bubble-panel border-y-0 border-l-0 flex-col justify-between py-2.5 shrink-0 transition-all duration-150 ${
             expandedRail ? 'w-[214px]' : 'w-[84px]'
           }`}
         >
           <div className="px-2 space-y-1.5 overflow-y-auto pos-scroll pb-2 pt-0.5">
-            {NAV_ITEMS.filter((item) => {
-              if (!allowedTabs.includes(item.id)) return false;
-              if (shop.businessType === 'mart_grocery' && (item.id === 'tables' || item.id === 'kds')) {
-                return false;
-              }
-              return true;
-            }).map(
+            {visibleNavItems.map(
               ({ id, label, shortLabel, Icon }) => {
                 const active = activeTab === id;
                 const displayLabel =
@@ -382,8 +412,275 @@ export const AppShell: React.FC<AppShellProps> = ({
         </nav>
 
         {/* Active Workspace Pane */}
-        <main className="flex-1 min-w-0 min-h-0 overflow-hidden flex flex-col">{children}</main>
+        <main className="flex-1 min-w-0 min-h-0 overflow-hidden flex flex-col">
+          {autoLandBanner && (
+            <div
+              role="status"
+              className={`px-4 py-2 border-b flex flex-wrap items-center justify-between gap-2 text-xs font-bold shrink-0 ${
+                autoLandBanner.source === 'whatsapp'
+                  ? 'bg-emerald-50 dark:bg-emerald-950/70 border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200'
+                  : 'bg-blue-50 dark:bg-blue-950/70 border-blue-200 dark:border-blue-800 text-blue-900 dark:text-blue-200'
+              }`}
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                {autoLandBanner.source === 'whatsapp' ? (
+                  <MessageCircle className="h-4 w-4 text-emerald-600 shrink-0" />
+                ) : (
+                  <Globe className="h-4 w-4 text-blue-600 shrink-0" />
+                )}
+                <span className="truncate">{autoLandBanner.text}</span>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                {onJumpToAutoLandedOrder && (
+                  <button
+                    type="button"
+                    onClick={onJumpToAutoLandedOrder}
+                    className="h-7 px-3 rounded-full bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-[11px] font-bold"
+                  >
+                    Open in POS
+                  </button>
+                )}
+                {onDismissAutoLandBanner && (
+                  <button
+                    type="button"
+                    onClick={onDismissAutoLandBanner}
+                    className="h-7 px-2.5 rounded-full border border-current/25 text-[11px] font-bold"
+                  >
+                    Dismiss
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+          {printRelayBanner && (
+            <div
+              role="status"
+              className="px-4 py-2 border-b bg-emerald-50 dark:bg-emerald-950/70 border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200 flex items-center justify-between gap-2 text-xs font-bold shrink-0"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <Printer className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                <span className="truncate">{printRelayBanner}</span>
+              </div>
+              {onDismissPrintRelayBanner && (
+                <button
+                  type="button"
+                  onClick={onDismissPrintRelayBanner}
+                  className="h-7 px-2.5 rounded-full border border-current/25 text-[11px] font-bold shrink-0"
+                >
+                  Dismiss
+                </button>
+              )}
+            </div>
+          )}
+          {children}
+        </main>
       </div>
+
+      {/* Mobile Bottom Thumb Navigation Bar */}
+      <nav
+        aria-label="Mobile POS Navigation"
+        className="md:hidden glass-bubble-panel border-x-0 border-b-0 pb-safe px-1.5 py-1 flex items-center justify-around gap-1 shrink-0 z-30"
+      >
+        {primaryMobileTabs.map(({ id, label, shortLabel, Icon }) => {
+          const active = activeTab === id;
+          const displayShort =
+            shop.businessType === 'mart_grocery' && id === 'inventory' ? 'Products' : shortLabel;
+          return (
+            <button
+              key={id}
+              type="button"
+              onClick={() => {
+                playPosBeep('tap');
+                setShowMobileMoreSheet(false);
+                onSelectTab(id);
+              }}
+              aria-label={label}
+              aria-current={active ? 'page' : undefined}
+              className={`relative flex-1 min-h-11 py-1 px-1 rounded-[14px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
+                active
+                  ? 'btn-3d-primary'
+                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/50 dark:hover:bg-slate-800/60'
+              }`}
+            >
+              <Icon className="h-[18px] w-[18px] shrink-0" />
+              <span className="text-[10px] font-bold leading-none whitespace-nowrap">
+                {displayShort}
+              </span>
+              {id === 'kds' && kdsPendingCount > 0 && (
+                <span
+                  className={`absolute top-0.5 right-1.5 font-mono text-[9px] font-extrabold px-1.5 rounded-full ${
+                    active ? 'bg-white text-blue-700' : 'bg-amber-500 text-white'
+                  }`}
+                >
+                  {kdsPendingCount}
+                </span>
+              )}
+            </button>
+          );
+        })}
+
+        {overflowMobileTabs.length > 0 && (
+          <button
+            type="button"
+            onClick={() => {
+              playPosBeep('tap');
+              setShowMobileMoreSheet((v) => !v);
+            }}
+            aria-label="More POS Modules & Quick Actions"
+            aria-expanded={showMobileMoreSheet}
+            className={`relative flex-1 min-h-11 py-1 px-1 rounded-[14px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
+              overflowHasActiveTab || showMobileMoreSheet
+                ? 'btn-3d-dark'
+                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/50 dark:hover:bg-slate-800/60'
+            }`}
+          >
+            <MoreHorizontal className="h-[18px] w-[18px] shrink-0" />
+            <span className="text-[10px] font-bold leading-none whitespace-nowrap">More</span>
+          </button>
+        )}
+      </nav>
+
+      {/* Mobile Slide-Up More Modules & Quick Actions Sheet */}
+      {showMobileMoreSheet && (
+        <div
+          className="md:hidden fixed inset-0 z-50 bg-slate-900/55 backdrop-blur-sm flex items-end justify-center"
+          onClick={() => setShowMobileMoreSheet(false)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="All POS Modules and Quick Actions"
+            onClick={(e) => e.stopPropagation()}
+            className="w-full glass-bubble-panel rounded-t-[28px] rounded-b-none border-b-0 p-4 pb-safe shadow-2xl space-y-4 max-h-[82dvh] overflow-y-auto pos-scroll animate-modal-pop"
+          >
+            <div className="w-10 h-1.5 bg-slate-300 dark:bg-slate-700 rounded-full mx-auto" />
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="text-sm font-extrabold text-slate-900 dark:text-white truncate">
+                  {shop.name} · {currentUser.name}
+                </div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400 capitalize truncate">
+                  {currentUser.role} · {openShiftActive ? 'Shift Open' : 'Shift Closed'}
+                </div>
+              </div>
+              <button
+                type="button"
+                aria-label="Close menu"
+                onClick={() => setShowMobileMoreSheet(false)}
+                className="h-10 w-10 rounded-full btn-3d-surface flex items-center justify-center shrink-0"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-3 gap-2">
+              {visibleNavItems.map(({ id, label, shortLabel, Icon }) => {
+                const active = activeTab === id;
+                const displayShort =
+                  shop.businessType === 'mart_grocery' && id === 'inventory'
+                    ? 'Products'
+                    : shortLabel;
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => {
+                      playPosBeep('tap');
+                      setShowMobileMoreSheet(false);
+                      onSelectTab(id);
+                    }}
+                    aria-label={label}
+                    className={`min-h-[60px] p-2 rounded-[16px] flex flex-col items-center justify-center gap-1.5 text-center ${
+                      active ? 'btn-3d-primary' : 'btn-3d-surface'
+                    }`}
+                  >
+                    <Icon className="h-4 w-4 shrink-0" />
+                    <span className="text-[11px] font-bold leading-tight whitespace-nowrap truncate max-w-full">
+                      {displayShort}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="pt-2 border-t border-slate-200/70 dark:border-slate-800 grid grid-cols-2 gap-2">
+              {onOpenRemoteAnalytics && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    playPosBeep('tap');
+                    setShowMobileMoreSheet(false);
+                    onOpenRemoteAnalytics();
+                  }}
+                  className={`h-11 px-3 rounded-2xl text-xs font-bold flex items-center justify-center gap-1.5 ${
+                    cloudConnected ? 'btn-3d-emerald' : 'btn-3d-surface'
+                  }`}
+                >
+                  <Cloud className="h-4 w-4" />
+                  <span>{cloudConnected ? 'Cloud Live' : 'Cloud Analytics'}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setShowMobileMoreSheet(false);
+                  onQuickLinkDisk();
+                }}
+                className={`h-11 px-3 rounded-2xl text-xs font-bold flex items-center justify-center gap-1.5 ${
+                  diskStatus.linked ? 'btn-3d-emerald' : 'btn-3d-surface'
+                }`}
+              >
+                <HardDrive className="h-4 w-4" />
+                <span className="truncate">
+                  {diskStatus.linked ? 'Drive Linked' : 'Backup Drive'}
+                </span>
+              </button>
+              {onOpenShopQr && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    playPosBeep('tap');
+                    setShowMobileMoreSheet(false);
+                    onOpenShopQr();
+                  }}
+                  className="h-11 px-3 rounded-2xl btn-3d-surface text-xs font-bold flex items-center justify-center gap-1.5"
+                >
+                  <QrCode className="h-4 w-4 text-blue-600 dark:text-blue-400" />
+                  <span>Shop QR</span>
+                </button>
+              )}
+              {availableApkUpdate && onOpenApkUpdate && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    playPosBeep('tap');
+                    setShowMobileMoreSheet(false);
+                    onOpenApkUpdate();
+                  }}
+                  className="h-11 px-3 rounded-2xl btn-3d-amber text-xs font-bold flex items-center justify-center gap-1.5"
+                >
+                  <Download className="h-4 w-4" />
+                  <span>Update v{availableApkUpdate.versionName}</span>
+                </button>
+              )}
+              {!isInstalled && (isInstallable || isIOS) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMobileMoreSheet(false);
+                    if (isInstallable) install();
+                    else setShowIosGuide(true);
+                  }}
+                  className="h-11 px-3 rounded-2xl btn-3d-primary text-xs font-bold flex items-center justify-center gap-1.5"
+                >
+                  <Download className="h-4 w-4" />
+                  <span>Install App</span>
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {showIosGuide && (
         <div className="fixed inset-0 z-50 bg-slate-900/55 backdrop-blur-md flex items-center justify-center p-4">

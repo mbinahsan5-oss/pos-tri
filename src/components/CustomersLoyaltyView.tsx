@@ -39,7 +39,7 @@ export const CustomersLoyaltyView: React.FC<CustomersLoyaltyViewProps> = ({
     : [];
 
   return (
-    <div className="flex-1 min-h-0 flex flex-col p-5 gap-4 overflow-hidden">
+    <div className="flex-1 min-h-0 flex flex-col p-3 sm:p-5 gap-3 sm:gap-4 overflow-y-auto lg:overflow-hidden pos-scroll">
       <div className="glass-bubble-panel rounded-[22px] p-4 flex flex-wrap items-center justify-between gap-3 shrink-0">
         <div>
           <h1 className="text-lg font-extrabold text-slate-900 dark:text-white flex items-center gap-2">
@@ -59,7 +59,7 @@ export const CustomersLoyaltyView: React.FC<CustomersLoyaltyViewProps> = ({
               placeholder="Search phone or name..."
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              className="h-10 pl-10 pr-4 rounded-full border border-slate-300/80 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs w-56 text-slate-900 dark:text-white"
+              className="h-10 pl-10 pr-4 rounded-full border border-slate-300/80 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs w-full sm:w-56 text-slate-900 dark:text-white"
             />
           </div>
 
@@ -77,9 +77,9 @@ export const CustomersLoyaltyView: React.FC<CustomersLoyaltyViewProps> = ({
         </div>
       </div>
 
-      <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 gap-4 overflow-hidden">
+      <div className="lg:flex-1 lg:min-h-0 grid grid-cols-1 lg:grid-cols-12 gap-4 lg:overflow-hidden">
         {/* Left Directory */}
-        <div className="lg:col-span-7 glass-bubble-panel rounded-[24px] flex flex-col min-h-0 overflow-hidden">
+        <div className="lg:col-span-7 glass-bubble-panel rounded-[24px] flex flex-col min-h-[340px] lg:min-h-0 overflow-hidden">
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -154,7 +154,7 @@ export const CustomersLoyaltyView: React.FC<CustomersLoyaltyViewProps> = ({
         </div>
 
         {/* Right VIP Detail & Order History */}
-        <div className="lg:col-span-5 glass-bubble-panel rounded-[24px] p-5 flex flex-col min-h-0 overflow-hidden">
+        <div className="lg:col-span-5 glass-bubble-panel rounded-[24px] p-4 sm:p-5 flex flex-col min-h-[320px] lg:min-h-0 overflow-hidden">
           {selectedCustomer ? (
             <>
               <div className="border-b border-slate-200 dark:border-slate-800 pb-3 shrink-0">
